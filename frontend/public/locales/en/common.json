@@ -325,6 +325,7 @@
     "confirmAcceptAll": "Accept all pending matches for {{league}}?",
     "acceptAllSuccess": "All matches accepted",
     "acceptAllError": "Failed to accept all matches",
+    "acceptingAll": "Accepting...",
     "comingSoon": "More Admin Features",
     "comingSoonDesc": "Additional administrative tools are in development",
     "moreAdminCopy": "User management, league settings, and more will be available soon",
@@ -427,7 +428,9 @@
   },
   "matches": {
     "empty": "No matches found",
-    "loadError": "Failed to load matches"
+    "loadError": "Failed to load matches",
+    "autoAcceptPending": "Accept all pending",
+    "confirmAcceptAllPending": "Accept all pending matches you administer?"
   },
   "profile": {
     "username": "Username",

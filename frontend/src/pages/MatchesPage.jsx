@@ -28,6 +28,7 @@ export default function MatchesPage() {
   const [status, setStatus] = useState('all'); // all | accepted | pending
   const [sort, setSort] = useState('created_desc'); // created_desc | created_asc | played_desc | played_asc
   const [loading, setLoading] = useState(true);
+  const [acceptingAll, setAcceptingAll] = useState(false);
 
   const me = useMemo(() => {
     try {
@@ -59,6 +60,22 @@ export default function MatchesPage() {
     fetchData();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page, status, sort]);
+
+  const handleAcceptAllPending = async () => {
+    if (!window.confirm(t('matches.confirmAcceptAllPending'))) return;
+    try {
+      setAcceptingAll(true);
+      const { data } = await matchesAPI.acceptAllPending();
+      toast.success(data.message || t('admin.acceptAllSuccess'));
+      setPage(1);
+      fetchData({ page: 1 });
+    } catch (e) {
+      const msg = e.response?.data?.error || t('admin.acceptAllError');
+      toast.error(msg);
+    } finally {
+      setAcceptingAll(false);
+    }
+  };
 
   const canPrev = page > 1;
   const canNext = page < pages;
@@ -123,6 +140,18 @@ export default function MatchesPage() {
               </SelectContent>
             </Select>
           </div>
+          {me?.is_admin && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="shrink-0"
+              disabled={acceptingAll}
+              onClick={handleAcceptAllPending}
+            >
+              {acceptingAll ? t('admin.acceptingAll') : t('matches.autoAcceptPending')}
+            </Button>
+          )}
           <Button asChild className="shrink-0">
             <Link to="/app/matches/record">{t('cta.recordMatch')}</Link>
           </Button>
