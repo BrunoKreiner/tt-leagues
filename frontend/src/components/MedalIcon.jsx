@@ -1,26 +1,26 @@
 import React from 'react';
 
-const medalSrcByRank = {
-  1: '/img/badges/gold_badge.png',
-  2: '/img/badges/silver_badge.png',
-  3: '/img/badges/bronze_badge.png',
+const colorByRank = {
+  1: '#fbbf24',
+  2: '#d1d5db',
+  3: '#cd7f32',
 };
 
 export default function MedalIcon({ rank, size = 32, className = '' }) {
   if (!rank || rank > 3) return null;
-  const src = medalSrcByRank[rank];
-  const alt = rank === 1 ? 'Gold medal' : rank === 2 ? 'Silver medal' : 'Bronze medal';
-  
+  const color = colorByRank[rank];
+
   return (
-    <div className={`relative inline-flex items-center justify-center ${className}`} style={{ width: size, height: size }}>
-      <img
-        src={src}
-        alt={alt}
-        width={size}
-        height={size}
-        className="select-none absolute inset-0"
-        loading="lazy"
-      />
+    <div
+      className={`inline-flex items-center justify-center ${className}`}
+      style={{ width: size, height: size }}
+    >
+      <span
+        className="font-extrabold tabular-nums leading-none select-none"
+        style={{ color, fontSize: Math.round(size * 0.7) }}
+      >
+        {rank}.
+      </span>
     </div>
   );
 }
