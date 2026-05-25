@@ -22,6 +22,81 @@ async function getRosterById(leagueId, rosterId, tx = database) {
 }
 
 /**
+ * Recompute a match's ELO using the players' live current_elo, update the
+ * match row's elo_before/after columns, advance both rosters' current_elo,
+ * and append elo_history rows. The match must already have winner-determining
+ * fields populated (sets_won, points_total). Caller is responsible for setting
+ * is_accepted / accepted_at / elo_applied flags on the match row.
+ *
+ * Returns the chained deltas and the players' user IDs for notification use.
+ */
+async function recomputeAndApplyMatchEloTx(tx, match) {
+    const p1Roster = await tx.get(
+        'SELECT id, user_id, current_elo FROM league_roster WHERE id = ?',
+        [match.player1_roster_id]
+    );
+    const p2Roster = await tx.get(
+        'SELECT id, user_id, current_elo FROM league_roster WHERE id = ?',
+        [match.player2_roster_id]
+    );
+    if (!p1Roster || !p2Roster) {
+        throw new Error(`Missing roster row(s) for match ${match.id}`);
+    }
+
+    const p1Before = p1Roster.current_elo;
+    const p2Before = p2Roster.current_elo;
+    const didP1Win = match.player1_sets_won > match.player2_sets_won;
+
+    const eloResult = calculateNewElos(
+        p1Before,
+        p2Before,
+        match.player1_points_total || 0,
+        match.player2_points_total || 0,
+        didP1Win,
+        match.player1_sets_won,
+        match.player2_sets_won
+    );
+
+    const p1After = eloResult.newRating1;
+    const p2After = eloResult.newRating2;
+    const p1Change = p1After - p1Before;
+    const p2Change = p2After - p2Before;
+
+    await tx.run(
+        `UPDATE matches
+         SET player1_elo_before = ?, player2_elo_before = ?,
+             player1_elo_after = ?,  player2_elo_after  = ?
+         WHERE id = ?`,
+        [p1Before, p2Before, p1After, p2After, match.id]
+    );
+
+    await tx.run(
+        'UPDATE league_roster SET current_elo = ? WHERE id = ?',
+        [p1After, p1Roster.id]
+    );
+    await tx.run(
+        'UPDATE league_roster SET current_elo = ? WHERE id = ?',
+        [p2After, p2Roster.id]
+    );
+
+    await tx.run(
+        'INSERT INTO elo_history (user_id, league_id, roster_id, match_id, elo_before, elo_after, elo_change, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)',
+        [p1Roster.user_id || null, match.league_id, p1Roster.id, match.id, p1Before, p1After, p1Change]
+    );
+    await tx.run(
+        'INSERT INTO elo_history (user_id, league_id, roster_id, match_id, elo_before, elo_after, elo_change, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)',
+        [p2Roster.user_id || null, match.league_id, p2Roster.id, match.id, p2Before, p2After, p2Change]
+    );
+
+    return {
+        p1UserId: p1Roster.user_id || null,
+        p2UserId: p2Roster.user_id || null,
+        p1Before, p1After, p1Change,
+        p2Before, p2After, p2Change,
+    };
+}
+
+/**
  * Get user's matches
  * GET /api/matches
  */
@@ -703,109 +778,77 @@ router.delete('/:id', authenticateToken, requireAdmin, validateId, async (req, r
 router.post('/:id/accept', authenticateToken, validateId, async (req, res) => {
     try {
         const matchId = parseInt(req.params.id);
-        
+
         const match = await database.get(`
-            SELECT 
+            SELECT
                 m.id, m.league_id, m.player1_id, m.player2_id, m.is_accepted,
                 m.player1_roster_id, m.player2_roster_id, m.winner_roster_id,
-                m.player1_elo_after, m.player2_elo_after
+                m.player1_sets_won, m.player2_sets_won,
+                m.player1_points_total, m.player2_points_total
             FROM matches m
             WHERE m.id = ?
         `, [matchId]);
-        
+
         if (!match) {
             return res.status(404).json({ error: 'Match not found' });
         }
-        
+
         if (match.is_accepted) {
             return res.status(400).json({ error: 'Match is already accepted' });
         }
-        
+
         // Check if user is admin or league admin
         if (!req.user.is_admin) {
             const leagueAdmin = await database.get(
                 'SELECT is_admin FROM league_roster WHERE league_id = ? AND user_id = ?',
                 [match.league_id, req.user.id]
             );
-            
+
             if (!leagueAdmin || !leagueAdmin.is_admin) {
                 return res.status(403).json({ error: 'League admin access required' });
             }
         }
-        
+
         // Check league elo update mode
         const league = await database.get('SELECT name, elo_update_mode FROM leagues WHERE id = ?', [match.league_id]);
         const mode = league && league.elo_update_mode ? league.elo_update_mode : 'immediate';
 
         if (mode === 'immediate') {
             const result = await database.withTransaction(async (tx) => {
-                // Accept match and mark elo_applied
+                const elo = await recomputeAndApplyMatchEloTx(tx, match);
+
                 await tx.run(
                     'UPDATE matches SET is_accepted = ?, accepted_by = ?, accepted_at = CURRENT_TIMESTAMP, elo_applied = ?, elo_applied_at = CURRENT_TIMESTAMP WHERE id = ?',
                     [true, req.user.id, true, matchId]
                 );
 
-                // Update player ELO ratings
-                await tx.run(
-                    'UPDATE league_roster SET current_elo = ? WHERE league_id = ? AND id = ?',
-                    [match.player1_elo_after, match.league_id, match.player1_roster_id]
-                );
-
-                await tx.run(
-                    'UPDATE league_roster SET current_elo = ? WHERE league_id = ? AND id = ?',
-                    [match.player2_elo_after, match.league_id, match.player2_roster_id]
-                );
-
-                // Record ELO history
-                const before = await tx.get(
-                    'SELECT player1_elo_before, player2_elo_before FROM matches WHERE id = ?',
-                    [matchId]
-                );
-
-                const player1EloChange = match.player1_elo_after - before.player1_elo_before;
-                const player2EloChange = match.player2_elo_after - before.player2_elo_before;
-
-                const p1User = await tx.get('SELECT user_id FROM league_roster WHERE id = ?', [match.player1_roster_id]);
-                const p2User = await tx.get('SELECT user_id FROM league_roster WHERE id = ?', [match.player2_roster_id]);
-
-                await tx.run(
-                    'INSERT INTO elo_history (user_id, league_id, roster_id, match_id, elo_before, elo_after, elo_change, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)',
-                    [p1User?.user_id || null, match.league_id, match.player1_roster_id, matchId, before.player1_elo_before, match.player1_elo_after, player1EloChange]
-                );
-
-                await tx.run(
-                    'INSERT INTO elo_history (user_id, league_id, roster_id, match_id, elo_before, elo_after, elo_change, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)',
-                    [p2User?.user_id || null, match.league_id, match.player2_roster_id, matchId, before.player2_elo_before, match.player2_elo_after, player2EloChange]
-                );
-
-                // Notifications
-                if (p1User?.user_id) {
+                if (elo.p1UserId) {
                     await tx.run(
                         'INSERT INTO notifications (user_id, type, title, message, related_id) VALUES (?, ?, ?, ?, ?)',
                         [
-                            p1User.user_id,
+                            elo.p1UserId,
                             'match_accepted',
                             'Match Accepted',
-                            `Your match result in "${league.name}" has been accepted. ELO change: ${player1EloChange > 0 ? '+' : ''}${player1EloChange}`,
+                            `Your match result in "${league.name}" has been accepted. ELO change: ${elo.p1Change > 0 ? '+' : ''}${elo.p1Change}`,
                             matchId
                         ]
                     );
                 }
 
-                if (p2User?.user_id) {
+                if (elo.p2UserId) {
                     await tx.run(
                         'INSERT INTO notifications (user_id, type, title, message, related_id) VALUES (?, ?, ?, ?, ?)',
                         [
-                            p2User.user_id,
+                            elo.p2UserId,
                             'match_accepted',
                             'Match Accepted',
-                            `Your match result in "${league.name}" has been accepted. ELO change: ${player2EloChange > 0 ? '+' : ''}${player2EloChange}`,
+                            `Your match result in "${league.name}" has been accepted. ELO change: ${elo.p2Change > 0 ? '+' : ''}${elo.p2Change}`,
                             matchId
                         ]
                     );
                 }
 
-                return { player1EloChange, player2EloChange };
+                return { player1EloChange: elo.p1Change, player2EloChange: elo.p2Change };
             });
 
             await markLeagueSnapshotDirty(match.league_id);
@@ -883,11 +926,11 @@ router.post('/leagues/:leagueId/accept-all', authenticateToken, async (req, res)
         const pendingMatches = await database.all(
             `SELECT id, league_id, player1_id, player2_id, is_accepted,
                     player1_roster_id, player2_roster_id, winner_roster_id,
-                    player1_elo_before, player2_elo_before,
-                    player1_elo_after, player2_elo_after
+                    player1_sets_won, player2_sets_won,
+                    player1_points_total, player2_points_total
              FROM matches
              WHERE league_id = ? AND is_accepted = ?
-             ORDER BY created_at ASC`,
+             ORDER BY COALESCE(played_at, created_at) ASC, id ASC`,
             [leagueId, false]
         );
 
@@ -905,48 +948,23 @@ router.post('/leagues/:leagueId/accept-all', authenticateToken, async (req, res)
             try {
                 if (mode === 'immediate') {
                     await database.withTransaction(async (tx) => {
+                        const elo = await recomputeAndApplyMatchEloTx(tx, match);
+
                         await tx.run(
                             'UPDATE matches SET is_accepted = ?, accepted_by = ?, accepted_at = CURRENT_TIMESTAMP, elo_applied = ?, elo_applied_at = CURRENT_TIMESTAMP WHERE id = ?',
                             [true, req.user.id, true, match.id]
                         );
 
-                        await tx.run(
-                            'UPDATE league_roster SET current_elo = ? WHERE league_id = ? AND id = ?',
-                            [match.player1_elo_after, match.league_id, match.player1_roster_id]
-                        );
-
-                        await tx.run(
-                            'UPDATE league_roster SET current_elo = ? WHERE league_id = ? AND id = ?',
-                            [match.player2_elo_after, match.league_id, match.player2_roster_id]
-                        );
-
-                        const player1EloChange = match.player1_elo_after - match.player1_elo_before;
-                        const player2EloChange = match.player2_elo_after - match.player2_elo_before;
-
-                        const p1User = await tx.get('SELECT user_id FROM league_roster WHERE id = ?', [match.player1_roster_id]);
-                        const p2User = await tx.get('SELECT user_id FROM league_roster WHERE id = ?', [match.player2_roster_id]);
-
-                        await tx.run(
-                            'INSERT INTO elo_history (user_id, league_id, roster_id, match_id, elo_before, elo_after, elo_change, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)',
-                            [p1User?.user_id || null, match.league_id, match.player1_roster_id, match.id, match.player1_elo_before, match.player1_elo_after, player1EloChange]
-                        );
-
-                        await tx.run(
-                            'INSERT INTO elo_history (user_id, league_id, roster_id, match_id, elo_before, elo_after, elo_change, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)',
-                            [p2User?.user_id || null, match.league_id, match.player2_roster_id, match.id, match.player2_elo_before, match.player2_elo_after, player2EloChange]
-                        );
-
-                        if (p1User?.user_id) {
+                        if (elo.p1UserId) {
                             await tx.run(
                                 'INSERT INTO notifications (user_id, type, title, message, related_id) VALUES (?, ?, ?, ?, ?)',
-                                [p1User.user_id, 'match_accepted', 'Match Accepted', `Your match result in "${league.name}" has been accepted. ELO change: ${player1EloChange > 0 ? '+' : ''}${player1EloChange}`, match.id]
+                                [elo.p1UserId, 'match_accepted', 'Match Accepted', `Your match result in "${league.name}" has been accepted. ELO change: ${elo.p1Change > 0 ? '+' : ''}${elo.p1Change}`, match.id]
                             );
                         }
-
-                        if (p2User?.user_id) {
+                        if (elo.p2UserId) {
                             await tx.run(
                                 'INSERT INTO notifications (user_id, type, title, message, related_id) VALUES (?, ?, ?, ?, ?)',
-                                [p2User.user_id, 'match_accepted', 'Match Accepted', `Your match result in "${league.name}" has been accepted. ELO change: ${player2EloChange > 0 ? '+' : ''}${player2EloChange}`, match.id]
+                                [elo.p2UserId, 'match_accepted', 'Match Accepted', `Your match result in "${league.name}" has been accepted. ELO change: ${elo.p2Change > 0 ? '+' : ''}${elo.p2Change}`, match.id]
                             );
                         }
                     });
@@ -992,6 +1010,128 @@ router.post('/leagues/:leagueId/accept-all', authenticateToken, async (req, res)
 });
 
 /**
+ * Accept all pending matches the caller has admin authority over.
+ * System admins accept across all leagues; league admins accept only in leagues they admin.
+ * POST /api/matches/accept-all-pending
+ */
+router.post('/accept-all-pending', authenticateToken, async (req, res) => {
+    try {
+        let pendingMatches;
+        if (req.user.is_admin) {
+            pendingMatches = await database.all(
+                `SELECT id, league_id, player1_roster_id, player2_roster_id,
+                        player1_sets_won, player2_sets_won,
+                        player1_points_total, player2_points_total
+                 FROM matches
+                 WHERE is_accepted = ?
+                 ORDER BY league_id ASC, COALESCE(played_at, created_at) ASC, id ASC`,
+                [false]
+            );
+        } else {
+            pendingMatches = await database.all(
+                `SELECT m.id, m.league_id, m.player1_roster_id, m.player2_roster_id,
+                        m.player1_sets_won, m.player2_sets_won,
+                        m.player1_points_total, m.player2_points_total
+                 FROM matches m
+                 WHERE m.is_accepted = ?
+                   AND EXISTS (
+                       SELECT 1 FROM league_roster lr
+                       WHERE lr.league_id = m.league_id AND lr.user_id = ? AND lr.is_admin = ?
+                   )
+                 ORDER BY m.league_id ASC, COALESCE(m.played_at, m.created_at) ASC, m.id ASC`,
+                [false, req.user.id, true]
+            );
+        }
+
+        if (pendingMatches.length === 0) {
+            return res.json({ message: 'No pending matches to accept', accepted: 0, total: 0 });
+        }
+
+        const leagueCache = new Map();
+        const getLeague = async (leagueId) => {
+            if (leagueCache.has(leagueId)) return leagueCache.get(leagueId);
+            const row = await database.get('SELECT name, elo_update_mode FROM leagues WHERE id = ?', [leagueId]);
+            leagueCache.set(leagueId, row);
+            return row;
+        };
+
+        let accepted = 0;
+        const errors = [];
+        const touchedLeagues = new Set();
+
+        for (const match of pendingMatches) {
+            try {
+                const league = await getLeague(match.league_id);
+                const mode = league && league.elo_update_mode ? league.elo_update_mode : 'immediate';
+                const leagueName = league ? league.name : `League ${match.league_id}`;
+
+                if (mode === 'immediate') {
+                    await database.withTransaction(async (tx) => {
+                        const elo = await recomputeAndApplyMatchEloTx(tx, match);
+
+                        await tx.run(
+                            'UPDATE matches SET is_accepted = ?, accepted_by = ?, accepted_at = CURRENT_TIMESTAMP, elo_applied = ?, elo_applied_at = CURRENT_TIMESTAMP WHERE id = ?',
+                            [true, req.user.id, true, match.id]
+                        );
+
+                        if (elo.p1UserId) {
+                            await tx.run(
+                                'INSERT INTO notifications (user_id, type, title, message, related_id) VALUES (?, ?, ?, ?, ?)',
+                                [elo.p1UserId, 'match_accepted', 'Match Accepted', `Your match result in "${leagueName}" has been accepted. ELO change: ${elo.p1Change > 0 ? '+' : ''}${elo.p1Change}`, match.id]
+                            );
+                        }
+                        if (elo.p2UserId) {
+                            await tx.run(
+                                'INSERT INTO notifications (user_id, type, title, message, related_id) VALUES (?, ?, ?, ?, ?)',
+                                [elo.p2UserId, 'match_accepted', 'Match Accepted', `Your match result in "${leagueName}" has been accepted. ELO change: ${elo.p2Change > 0 ? '+' : ''}${elo.p2Change}`, match.id]
+                            );
+                        }
+                    });
+                } else {
+                    await database.run(
+                        'UPDATE matches SET is_accepted = ?, accepted_by = ?, accepted_at = CURRENT_TIMESTAMP, elo_applied = ? WHERE id = ?',
+                        [true, req.user.id, false, match.id]
+                    );
+                    const p1User = await database.get('SELECT user_id FROM league_roster WHERE id = ?', [match.player1_roster_id]);
+                    const p2User = await database.get('SELECT user_id FROM league_roster WHERE id = ?', [match.player2_roster_id]);
+                    if (p1User?.user_id) {
+                        await database.run(
+                            'INSERT INTO notifications (user_id, type, title, message, related_id) VALUES (?, ?, ?, ?, ?)',
+                            [p1User.user_id, 'match_accepted_deferred', 'Match Accepted (Deferred ELO)', `Your match in "${leagueName}" was accepted. ELO will be applied during ${mode} consolidation.`, match.id]
+                        );
+                    }
+                    if (p2User?.user_id) {
+                        await database.run(
+                            'INSERT INTO notifications (user_id, type, title, message, related_id) VALUES (?, ?, ?, ?, ?)',
+                            [p2User.user_id, 'match_accepted_deferred', 'Match Accepted (Deferred ELO)', `Your match in "${leagueName}" was accepted. ELO will be applied during ${mode} consolidation.`, match.id]
+                        );
+                    }
+                }
+                accepted++;
+                touchedLeagues.add(match.league_id);
+            } catch (err) {
+                console.error(`Failed to accept match ${match.id}:`, err);
+                errors.push({ matchId: match.id, error: err.message });
+            }
+        }
+
+        for (const leagueId of touchedLeagues) {
+            await markLeagueSnapshotDirty(leagueId);
+        }
+
+        res.json({
+            message: `Accepted ${accepted} of ${pendingMatches.length} matches`,
+            accepted,
+            total: pendingMatches.length,
+            errors: errors.length > 0 ? errors : undefined
+        });
+    } catch (error) {
+        console.error('Accept all pending matches error:', error);
+        res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
+/**
  * Consolidate deferred ELO updates for a league (league admin or system admin)
  * POST /api/leagues/:leagueId/consolidate?force=true
  */
@@ -1031,137 +1171,29 @@ router.post('/leagues/:leagueId/consolidate', authenticateToken, async (req, res
         // (No time restrictions - admins can consolidate whenever they want)
 
         // Fetch all accepted matches that haven't had ELO applied yet
-        console.log(`Fetching matches for league ${leagueId}...`);
         const matches = await database.all(
-            `SELECT 
-                id, player1_roster_id, player2_roster_id,
+            `SELECT
+                id, league_id, player1_roster_id, player2_roster_id,
                 player1_points_total, player2_points_total,
                 player1_sets_won, player2_sets_won
             FROM matches
             WHERE league_id = ? AND is_accepted = ? AND (elo_applied = ? OR elo_applied IS NULL)
-            ORDER BY accepted_at ASC`,
+            ORDER BY COALESCE(played_at, accepted_at, created_at) ASC, id ASC`,
             [leagueId, true, false]
         );
 
         console.log(`Found ${matches.length} matches to consolidate for league ${leagueId}`);
-        if (matches.length > 0) {
-            console.log('Match IDs:', matches.map(m => m.id));
-        }
 
         if (matches.length === 0) {
-            console.log(`No matches to consolidate for league ${leagueId}`);
             return res.status(400).json({ error: 'No matches to consolidate' });
         }
 
-        const rosterIds = Array.from(new Set(
-            matches.flatMap((m) => [m.player1_roster_id, m.player2_roster_id])
-        ));
-        const rosterPlaceholders = rosterIds.map(() => '?').join(', ');
-        const rosterRows = await database.all(
-            `SELECT id, user_id, current_elo FROM league_roster WHERE league_id = ? AND id IN (${rosterPlaceholders})`,
-            [leagueId, ...rosterIds]
-        );
-
-        const baseEloByRosterId = new Map();
-        const userIdByRosterId = new Map();
-        rosterRows.forEach((row) => {
-            baseEloByRosterId.set(row.id, row.current_elo);
-            userIdByRosterId.set(row.id, row.user_id);
-        });
-
-        if (baseEloByRosterId.size !== rosterIds.length) {
-            throw new Error('Missing roster entries for consolidation');
-        }
-
-        const deltaByRosterId = new Map();
-        rosterIds.forEach((id) => deltaByRosterId.set(id, 0));
-
-        const matchUpdates = matches.map((m) => {
-            const p1Base = baseEloByRosterId.get(m.player1_roster_id);
-            const p2Base = baseEloByRosterId.get(m.player2_roster_id);
-
-            if (p1Base == null || p2Base == null) {
-                throw new Error(`Missing base ELOs for match ${m.id}`);
-            }
-
-            const didP1Win = m.player1_sets_won > m.player2_sets_won;
-            const eloResult = calculateNewElos(
-                p1Base,
-                p2Base,
-                m.player1_points_total || 0,
-                m.player2_points_total || 0,
-                didP1Win,
-                m.player1_sets_won,
-                m.player2_sets_won
-            );
-
-            const p1Delta = eloResult.newRating1 - p1Base;
-            const p2Delta = eloResult.newRating2 - p2Base;
-
-            deltaByRosterId.set(m.player1_roster_id, deltaByRosterId.get(m.player1_roster_id) + p1Delta);
-            deltaByRosterId.set(m.player2_roster_id, deltaByRosterId.get(m.player2_roster_id) + p2Delta);
-
-            return {
-                matchId: m.id,
-                player1RosterId: m.player1_roster_id,
-                player2RosterId: m.player2_roster_id,
-                player1EloBefore: p1Base,
-                player2EloBefore: p2Base,
-                player1EloAfter: p1Base + p1Delta,
-                player2EloAfter: p2Base + p2Delta,
-                winnerRosterId: didP1Win ? m.player1_roster_id : m.player2_roster_id,
-                player1Delta: p1Delta,
-                player2Delta: p2Delta,
-            };
-        });
-
         await database.withTransaction(async (tx) => {
-            for (const update of matchUpdates) {
+            for (const match of matches) {
+                await recomputeAndApplyMatchEloTx(tx, match);
                 await tx.run(
-                    'UPDATE matches SET player1_elo_before = ?, player2_elo_before = ?, player1_elo_after = ?, player2_elo_after = ?, winner_roster_id = ?, elo_applied = ?, elo_applied_at = CURRENT_TIMESTAMP WHERE id = ?',
-                    [
-                        update.player1EloBefore,
-                        update.player2EloBefore,
-                        update.player1EloAfter,
-                        update.player2EloAfter,
-                        update.winnerRosterId,
-                        true,
-                        update.matchId
-                    ]
-                );
-
-                await tx.run(
-                    'INSERT INTO elo_history (user_id, league_id, roster_id, match_id, elo_before, elo_after, elo_change, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)',
-                    [
-                        userIdByRosterId.get(update.player1RosterId) || null,
-                        leagueId,
-                        update.player1RosterId,
-                        update.matchId,
-                        update.player1EloBefore,
-                        update.player1EloAfter,
-                        update.player1Delta
-                    ]
-                );
-                await tx.run(
-                    'INSERT INTO elo_history (user_id, league_id, roster_id, match_id, elo_before, elo_after, elo_change, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)',
-                    [
-                        userIdByRosterId.get(update.player2RosterId) || null,
-                        leagueId,
-                        update.player2RosterId,
-                        update.matchId,
-                        update.player2EloBefore,
-                        update.player2EloAfter,
-                        update.player2Delta
-                    ]
-                );
-            }
-
-            for (const [rosterId, delta] of deltaByRosterId.entries()) {
-                const base = baseEloByRosterId.get(rosterId);
-                if (base == null) continue;
-                await tx.run(
-                    'UPDATE league_roster SET current_elo = ? WHERE league_id = ? AND id = ?',
-                    [base + delta, leagueId, rosterId]
+                    'UPDATE matches SET elo_applied = ?, elo_applied_at = CURRENT_TIMESTAMP WHERE id = ?',
+                    [true, match.id]
                 );
             }
         });
