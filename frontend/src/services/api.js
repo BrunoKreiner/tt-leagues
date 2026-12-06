@@ -195,10 +195,10 @@ export const matchesAPI = {
   reject: (id, reason) => api.post(`/matches/${id}/reject`, { reason }),
   getPending: (params, options) => cachedGet('/matches/pending', { params }, options),
   previewElo: (matchData) => api.post('/matches/preview-elo', matchData),
-  acceptAllByLeague: (leagueId) => api.post(`/matches/leagues/${leagueId}/accept-all`),
-  acceptAllPending: () => api.post('/matches/accept-all-pending'),
-  consolidateLeague: (leagueId) => api.post(`/matches/leagues/${leagueId}/consolidate`),
-  recalculateLeagueElo: (leagueId, params) => api.post(`/matches/leagues/${leagueId}/recalculate-elo`, {}, { params }),
+  acceptAllByLeague: (leagueId) => api.post(`/matches/leagues/${leagueId}/accept-all`, {}, { timeout: 60000 }),
+  acceptAllPending: () => api.post('/matches/accept-all-pending', {}, { timeout: 60000 }),
+  consolidateLeague: (leagueId) => api.post(`/matches/leagues/${leagueId}/consolidate`, {}, { timeout: 60000 }),
+  recalculateLeagueElo: (leagueId, params) => api.post(`/matches/leagues/${leagueId}/recalculate-elo`, {}, { params, timeout: 60000 }),
   debugConsolidation: (leagueId, options) => cachedGet(`/matches/debug/consolidation/${leagueId}`, {}, options),
 };
 

@@ -2,7 +2,7 @@ const express = require('express');
 const { authenticateToken, requireAdmin } = require('../middleware/auth');
 const { validateMatchCreation, validateId, validatePagination } = require('../middleware/validation');
 const { calculateNewElos, validateMatchResult } = require('../utils/eloCalculator');
-const { recomputeAndApplyMatchEloTx, rebuildLeagueEloChain } = require('../utils/eloChain');
+const { recomputeAndApplyMatchEloTx, consolidateMatchesTx, rebuildLeagueEloChain } = require('../utils/eloChain');
 const database = require('../models/database');
 const { markLeagueSnapshotDirty } = require('../utils/leagueSnapshots');
 
@@ -1149,39 +1149,34 @@ router.post('/leagues/:leagueId/consolidate', authenticateToken, async (req, res
         
         console.log(`League ${leagueId} is in ${mode} mode - proceeding with consolidation`);
 
-        // Fetch all accepted matches that haven't had ELO applied yet
-        const matches = await database.all(
-            `SELECT
-                id, league_id, player1_roster_id, player2_roster_id,
-                player1_points_total, player2_points_total,
-                player1_sets_won, player2_sets_won,
-                played_at, accepted_at, created_at
-            FROM matches
-            WHERE league_id = ? AND is_accepted = ? AND (elo_applied = ? OR elo_applied IS NULL)
-            ORDER BY COALESCE(played_at, accepted_at, created_at) ASC, id ASC`,
-            [leagueId, true, false]
-        );
+        // Fetch and consolidate all accepted unapplied matches in a single transaction
+        // using batched writes (avoids N*8 round-trips on Postgres/Neon).
+        const { applied } = await database.withTransaction(async (tx) => {
+            const lockClause = database.isPg ? ' FOR UPDATE' : '';
+            const matches = await tx.all(
+                `SELECT
+                    id, league_id, player1_id, player2_id,
+                    player1_roster_id, player2_roster_id,
+                    player1_points_total, player2_points_total,
+                    player1_sets_won, player2_sets_won,
+                    played_at, accepted_at, created_at
+                FROM matches
+                WHERE league_id = ? AND is_accepted = ? AND (elo_applied = ? OR elo_applied IS NULL)
+                ORDER BY COALESCE(played_at, accepted_at, created_at) ASC, id ASC${lockClause}`,
+                [leagueId, true, false]
+            );
 
-        console.log(`Found ${matches.length} matches to consolidate for league ${leagueId}`);
+            console.log(`Found ${matches.length} matches to consolidate for league ${leagueId}`);
+            if (matches.length === 0) {
+                return { applied: 0 };
+            }
 
-        if (matches.length === 0) {
+            return consolidateMatchesTx(tx, leagueId, matches, { alreadyLocked: true });
+        });
+
+        if (applied === 0) {
             return res.status(400).json({ error: 'No matches to consolidate' });
         }
-
-        let applied = 0;
-        await database.withTransaction(async (tx) => {
-            for (const match of matches) {
-                const claim = await tx.run(
-                    'UPDATE matches SET elo_applied = ?, elo_applied_at = CURRENT_TIMESTAMP WHERE id = ? AND is_accepted = ? AND (elo_applied = ? OR elo_applied IS NULL)',
-                    [true, match.id, true, false]
-                );
-                if (!claim || claim.changes === 0) {
-                    continue;
-                }
-                await recomputeAndApplyMatchEloTx(tx, match);
-                applied++;
-            }
-        });
 
         await markLeagueSnapshotDirty(leagueId);
         console.log(`Consolidation completed successfully. Applied to ${applied} matches.`);
