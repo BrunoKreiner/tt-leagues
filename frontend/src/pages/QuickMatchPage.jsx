@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { leaguesAPI, matchesAPI } from '@/services/api';
@@ -13,6 +13,8 @@ import { Switch } from '@/components/ui/switch';
 import LoadingSpinner from '@/components/ui/LoadingSpinner';
 
 import { GAME_TYPE_VALUES, getGameTypeById, calculateWinner } from '@/constants/gameTypes';
+
+const QUICK_MATCH_LAST_LEAGUE_KEY = 'quickMatch.lastLeagueId';
 
 const PRESET_LOSER_SCORES = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
 const DEUCE_PAIRS = [
@@ -31,7 +33,8 @@ export default function QuickMatchPage() {
   const [selectedLeague, setSelectedLeague] = useState(null);
   const [selectedOpponent, setSelectedOpponent] = useState(null);
   const [selectedPlayer1, setSelectedPlayer1] = useState(null);
-  const [adminMode, setAdminMode] = useState(false);
+  const [adminMode, setAdminMode] = useState(() => Boolean(isAdmin));
+  const adminModeManuallyToggledRef = useRef(false);
   const [selectedGameType, setSelectedGameType] = useState('best_of_3');
   const [setScores, setSetScores] = useState([]);
 
@@ -110,7 +113,21 @@ export default function QuickMatchPage() {
         setLoadingLeagues(true);
         const { data } = await leaguesAPI.getAll({ page: 1, limit: 100 });
         const items = data.leagues || data.items || [];
-        setLeagues(items.filter((l) => l.is_member));
+        const memberLeagues = items.filter((l) => l.is_member);
+        setLeagues(memberLeagues);
+
+        if (memberLeagues.length > 0) {
+          let preferredId = null;
+          try {
+            const saved = Number(localStorage.getItem(QUICK_MATCH_LAST_LEAGUE_KEY));
+            if (Number.isInteger(saved) && memberLeagues.some((l) => l.id === saved)) {
+              preferredId = saved;
+            }
+          } catch {
+            // ignore storage access issues
+          }
+          setSelectedLeague((prev) => prev ?? preferredId ?? memberLeagues[0].id);
+        }
       } catch (e) {
         console.error('Failed to load leagues', e);
         toast.error(t('recordMatch.failedToLoadLeagues'));
@@ -122,16 +139,28 @@ export default function QuickMatchPage() {
   }, [t]);
 
   useEffect(() => {
+    if (isAdmin && !adminModeManuallyToggledRef.current) {
+      setAdminMode(true);
+    }
+  }, [isAdmin]);
+
+  useEffect(() => {
     if (!selectedLeague) {
       setMembers([]);
       setSelectedOpponent(null);
       setSelectedPlayer1(null);
-      setAdminMode(false);
+      setAdminMode(Boolean(isAdmin));
       return;
+    }
+    try {
+      localStorage.setItem(QUICK_MATCH_LAST_LEAGUE_KEY, String(selectedLeague));
+    } catch {
+      // ignore storage access issues
     }
     setSelectedOpponent(null);
     setSelectedPlayer1(null);
-    setAdminMode(false);
+    adminModeManuallyToggledRef.current = false;
+    setAdminMode(Boolean(isAdmin));
     const loadMembers = async () => {
       try {
         setLoadingMembers(true);
@@ -146,7 +175,7 @@ export default function QuickMatchPage() {
       }
     };
     loadMembers();
-  }, [selectedLeague, t]);
+  }, [selectedLeague, isAdmin, t]);
 
   useEffect(() => {
     if (!adminMode) {
@@ -340,7 +369,13 @@ export default function QuickMatchPage() {
                   {t('quickMatch.recordForAnotherPersonHint')}
                 </div>
               </div>
-              <Switch checked={adminMode} onCheckedChange={setAdminMode} />
+              <Switch
+                checked={adminMode}
+                onCheckedChange={(checked) => {
+                  adminModeManuallyToggledRef.current = true;
+                  setAdminMode(checked);
+                }}
+              />
             </div>
 
             {divider}

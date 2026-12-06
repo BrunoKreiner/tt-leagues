@@ -699,6 +699,16 @@ router.post('/:id/roster', authenticateToken, requireLeagueAdmin, validateId, as
             { context: 'roster display name' }
         );
 
+        const duplicate = await database.get(
+            'SELECT id, display_name FROM league_roster WHERE league_id = ? AND LOWER(TRIM(display_name)) = LOWER(?)',
+            [leagueId, displayName]
+        );
+        if (duplicate) {
+            return res.status(409).json({
+                error: `A member named "${duplicate.display_name}" already exists in this league`,
+            });
+        }
+
         const result = await database.run(
             'INSERT INTO league_roster (league_id, user_id, display_name) VALUES (?, ?, ?)',
             [leagueId, null, displayName]
@@ -715,6 +725,127 @@ router.post('/:id/roster', authenticateToken, requireLeagueAdmin, validateId, as
             return res.status(error.status || 400).json({ error: error.message, code: error.code });
         }
         console.error('Create roster placeholder error:', error);
+        res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
+/**
+ * Rename an unassigned placeholder roster member (league admin only)
+ * PUT /api/leagues/:id/roster/:rosterId
+ * Body: { display_name: string }
+ */
+router.put('/:id/roster/:rosterId', authenticateToken, requireLeagueAdmin, validateId, async (req, res) => {
+    try {
+        const leagueId = parseInt(req.params.id);
+        const rosterId = parseInt(req.params.rosterId);
+        const displayName = (req.body?.display_name || '').trim();
+
+        if (!Number.isInteger(rosterId) || rosterId < 1) {
+            return res.status(400).json({ error: 'Valid rosterId is required' });
+        }
+        if (!displayName || displayName.length > 200) {
+            return res.status(400).json({ error: 'display_name is required (max 200 characters)' });
+        }
+
+        moderateText(
+            { display_name: displayName },
+            { context: 'roster display name' }
+        );
+
+        const roster = await database.get(
+            'SELECT id, user_id, display_name FROM league_roster WHERE league_id = ? AND id = ?',
+            [leagueId, rosterId]
+        );
+        if (!roster) {
+            return res.status(404).json({ error: 'Roster entry not found' });
+        }
+        if (roster.user_id) {
+            return res.status(400).json({ error: 'Cannot rename an assigned user roster entry' });
+        }
+
+        const duplicate = await database.get(
+            'SELECT id, display_name FROM league_roster WHERE league_id = ? AND id != ? AND LOWER(TRIM(display_name)) = LOWER(?)',
+            [leagueId, rosterId, displayName]
+        );
+        if (duplicate) {
+            return res.status(409).json({
+                error: `A member named "${duplicate.display_name}" already exists in this league`,
+            });
+        }
+
+        await database.run(
+            'UPDATE league_roster SET display_name = ? WHERE league_id = ? AND id = ? AND user_id IS NULL',
+            [displayName, leagueId, rosterId]
+        );
+
+        const updated = await database.get(
+            'SELECT id as roster_id, league_id, user_id, display_name, current_elo, is_admin, joined_at FROM league_roster WHERE id = ?',
+            [rosterId]
+        );
+        await markLeagueSnapshotDirty(leagueId);
+        res.json({ message: 'Placeholder renamed', roster: updated });
+    } catch (error) {
+        if (error instanceof ModerationError) {
+            return res.status(error.status || 400).json({ error: error.message, code: error.code });
+        }
+        console.error('Rename roster placeholder error:', error);
+        res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
+/**
+ * Delete an unassigned placeholder roster member that has no matches or ELO history (league admin only)
+ * DELETE /api/leagues/:id/roster/:rosterId
+ */
+router.delete('/:id/roster/:rosterId', authenticateToken, requireLeagueAdmin, validateId, async (req, res) => {
+    try {
+        const leagueId = parseInt(req.params.id);
+        const rosterId = parseInt(req.params.rosterId);
+
+        if (!Number.isInteger(rosterId) || rosterId < 1) {
+            return res.status(400).json({ error: 'Valid rosterId is required' });
+        }
+
+        const roster = await database.get(
+            'SELECT id, user_id, display_name FROM league_roster WHERE league_id = ? AND id = ?',
+            [leagueId, rosterId]
+        );
+        if (!roster) {
+            return res.status(404).json({ error: 'Roster entry not found' });
+        }
+        if (roster.user_id) {
+            return res.status(400).json({ error: 'Cannot delete an assigned user roster entry' });
+        }
+
+        const matchRef = await database.get(
+            `SELECT COUNT(*) as count FROM matches
+             WHERE league_id = ? AND (player1_roster_id = ? OR player2_roster_id = ? OR winner_roster_id = ?)`,
+            [leagueId, rosterId, rosterId, rosterId]
+        );
+        if (Number(matchRef?.count || 0) > 0) {
+            return res.status(400).json({
+                error: 'Cannot delete a placeholder that has recorded matches',
+            });
+        }
+
+        const historyRef = await database.get(
+            'SELECT COUNT(*) as count FROM elo_history WHERE league_id = ? AND roster_id = ?',
+            [leagueId, rosterId]
+        );
+        if (Number(historyRef?.count || 0) > 0) {
+            return res.status(400).json({
+                error: 'Cannot delete a placeholder that has ELO history',
+            });
+        }
+
+        await database.run(
+            'DELETE FROM league_roster WHERE league_id = ? AND id = ? AND user_id IS NULL',
+            [leagueId, rosterId]
+        );
+        await markLeagueSnapshotDirty(leagueId);
+        res.json({ message: 'Placeholder deleted', roster_id: rosterId });
+    } catch (error) {
+        console.error('Delete roster placeholder error:', error);
         res.status(500).json({ error: 'Internal server error' });
     }
 });
