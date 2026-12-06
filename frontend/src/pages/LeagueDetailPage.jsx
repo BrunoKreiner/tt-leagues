@@ -1,6 +1,6 @@
 import { useEffect, useState, useMemo, useRef } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
-import { leaguesAPI, matchesAPI, badgesAPI } from '@/services/api';
+import { leaguesAPI, matchesAPI, badgesAPI, clearApiCache } from '@/services/api';
 import LoadingSpinner from '@/components/ui/LoadingSpinner';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -99,6 +99,10 @@ const LeagueDetailPage = () => {
   const [showQuickMatch, setShowQuickMatch] = useState(false);
 
   const [consolidating, setConsolidating] = useState(false);
+  const [eloAuditLoading, setEloAuditLoading] = useState(false);
+  const [eloRepairing, setEloRepairing] = useState(false);
+  const [eloAuditReport, setEloAuditReport] = useState(null);
+  const [resetBaseTo1200, setResetBaseTo1200] = useState(false);
 
   // Award badge (league admins + site admins)
   const [badges, setBadges] = useState([]);
@@ -1884,7 +1888,7 @@ const LeagueDetailPage = () => {
                 </Button>
               </div>
 
-              {/* ELO Consolidation */}
+              {/* ELO Consolidation & Recalculation */}
               <div className="space-y-2">
                 <h4 className="text-sm font-medium text-gray-300">ELO Management</h4>
                 <Button
@@ -1895,7 +1899,8 @@ const LeagueDetailPage = () => {
                       setConsolidating(true);
                       const res = await matchesAPI.consolidateLeague(id);
                       toast.success(res.data?.message || t('leagues.consolidationComplete'));
-                      await refreshLeagueData();
+                      clearApiCache();
+                      await Promise.all([refreshLeagueData(), fetchMatches()]);
                     } catch (e) {
                       toast.error(e?.response?.data?.error || t('leagues.consolidationError'));
                     } finally {
@@ -1906,6 +1911,135 @@ const LeagueDetailPage = () => {
                 >
                   {consolidating ? t('leagues.consolidating') : 'Consolidate ELO'}
                 </Button>
+
+                <div className="pt-2 border-t border-gray-800 space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-xs text-gray-400">
+                    <label htmlFor="reset-base-elo-toggle" className="cursor-pointer">
+                      Reset base ELO to 1200
+                    </label>
+                    <Switch
+                      id="reset-base-elo-toggle"
+                      checked={resetBaseTo1200}
+                      onCheckedChange={setResetBaseTo1200}
+                    />
+                  </div>
+                  <Button
+                    variant="outline"
+                    disabled={eloAuditLoading || eloRepairing}
+                    onClick={async () => {
+                      try {
+                        setEloAuditLoading(true);
+                        const res = await matchesAPI.recalculateLeagueElo(id, {
+                          dry_run: true,
+                          reset_base: resetBaseTo1200,
+                        });
+                        setEloAuditReport(res.data);
+                        toast.success(res.data?.message || 'ELO check complete');
+                      } catch (e) {
+                        toast.error(e?.response?.data?.error || 'Failed to check ELOs');
+                      } finally {
+                        setEloAuditLoading(false);
+                      }
+                    }}
+                    className="w-full"
+                  >
+                    {eloAuditLoading ? 'Checking ELOs...' : 'Check ELOs (Dry Run)'}
+                  </Button>
+
+                  {eloAuditReport && (
+                    <div className="rounded-md border border-gray-800 bg-gray-900/50 p-3 space-y-2 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-gray-200">
+                          {eloAuditReport.matches_changed} of {eloAuditReport.matches_replayed} matches differ
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setEloAuditReport(null)}
+                          className="text-gray-400 hover:text-gray-200"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+
+                      {Array.isArray(eloAuditReport.roster_diffs) && eloAuditReport.roster_diffs.some((r) => r.diff !== 0) && (
+                        <div className="space-y-1 max-h-40 overflow-y-auto border-t border-gray-800 pt-2">
+                          <div className="text-[11px] uppercase tracking-wider text-gray-400">Player ELO Changes</div>
+                          {eloAuditReport.roster_diffs
+                            .filter((r) => r.diff !== 0)
+                            .map((r) => (
+                              <div key={r.roster_id} className="flex items-center justify-between gap-2 tabular-nums">
+                                <span className="truncate text-gray-300">{r.display_name}</span>
+                                <span className="shrink-0">
+                                  {r.old_elo} → <span className="text-white font-medium">{r.new_elo}</span>{' '}
+                                  <span className={r.diff > 0 ? 'text-green-400' : 'text-red-400'}>
+                                    ({r.diff > 0 ? `+${r.diff}` : r.diff})
+                                  </span>
+                                </span>
+                              </div>
+                            ))}
+                        </div>
+                      )}
+
+                      {Array.isArray(eloAuditReport.match_diffs) && eloAuditReport.match_diffs.some((m) => m.changed) && (
+                        <div className="space-y-1 max-h-48 overflow-y-auto border-t border-gray-800 pt-2">
+                          <div className="text-[11px] uppercase tracking-wider text-gray-400">
+                            Changed Matches (newest first)
+                          </div>
+                          {[...eloAuditReport.match_diffs]
+                            .filter((m) => m.changed)
+                            .reverse()
+                            .slice(0, 25)
+                            .map((m) => (
+                              <div key={m.match_id} className="border-b border-gray-800/60 pb-1 last:border-0">
+                                <div className="text-gray-200 truncate">
+                                  #{m.match_id} {m.player1_name} {m.score} {m.player2_name}
+                                </div>
+                                <div className="text-[11px] text-gray-400 tabular-nums">
+                                  Old: {m.old.p1_before ?? '?'}→{m.old.p1_after ?? '?'} / {m.old.p2_before ?? '?'}→{m.old.p2_after ?? '?'}
+                                </div>
+                                <div className="text-[11px] text-blue-300 tabular-nums">
+                                  New: {m.new.p1_before}→{m.new.p1_after} ({m.new.p1_change >= 0 ? `+${m.new.p1_change}` : m.new.p1_change}) / {m.new.p2_before}→{m.new.p2_after} ({m.new.p2_change >= 0 ? `+${m.new.p2_change}` : m.new.p2_change})
+                                </div>
+                              </div>
+                            ))}
+                        </div>
+                      )}
+
+                      <Button
+                        variant={eloAuditReport.matches_changed > 0 ? 'default' : 'outline'}
+                        size="sm"
+                        disabled={eloRepairing}
+                        onClick={async () => {
+                          if (!window.confirm(`Recalculate and update ELO for ${eloAuditReport.matches_replayed} matches in this league?`)) {
+                            return;
+                          }
+                          try {
+                            setEloRepairing(true);
+                            const res = await matchesAPI.recalculateLeagueElo(id, {
+                              dry_run: false,
+                              reset_base: resetBaseTo1200,
+                            });
+                            toast.success(res.data?.message || 'League ELOs recalculated');
+                            setEloAuditReport(null);
+                            clearApiCache();
+                            await Promise.all([refreshLeagueData(), fetchMatches()]);
+                          } catch (e) {
+                            toast.error(e?.response?.data?.error || 'Failed to recalculate ELOs');
+                          } finally {
+                            setEloRepairing(false);
+                          }
+                        }}
+                        className="w-full"
+                      >
+                        {eloRepairing
+                          ? 'Recalculating...'
+                          : eloAuditReport.matches_changed > 0
+                            ? 'Apply ELO Repair'
+                            : 'Rebuild ELO History'}
+                      </Button>
+                    </div>
+                  )}
+                </div>
               </div>
 
             </CardContent>
