@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { toast } from 'sonner';
-import { Users, ListChecks, Calendar, Lock, Globe, Trophy, Swords, ChevronDown, ChevronUp } from 'lucide-react';
+import { Users, ListChecks, Calendar, Lock, Globe, Trophy, Swords, ChevronDown, ChevronUp, Pencil, Trash2, Check, X } from 'lucide-react';
 import { format } from 'date-fns';
 import { useAuth } from '@/contexts/AuthContext';
 import { useForm } from 'react-hook-form';
@@ -118,6 +118,10 @@ const LeagueDetailPage = () => {
   const [creatingPlaceholder, setCreatingPlaceholder] = useState(false);
   const [assignUserByRosterId, setAssignUserByRosterId] = useState({});
   const [assigningRosterId, setAssigningRosterId] = useState(null);
+  const [editingPlaceholderId, setEditingPlaceholderId] = useState(null);
+  const [editingPlaceholderName, setEditingPlaceholderName] = useState('');
+  const [savingPlaceholderId, setSavingPlaceholderId] = useState(null);
+  const [deletingPlaceholderId, setDeletingPlaceholderId] = useState(null);
 
   const canManageLeague = isAuthenticated && (isAdmin || userMembership?.is_admin);
 
@@ -330,7 +334,7 @@ const LeagueDetailPage = () => {
       setLeaderboardStatus('loaded');
       await fetchEloRange({ ttlMs: 0 });
       if (canManage) {
-        await fetchMembers();
+        await fetchMembers({ ttlMs: 0 });
       }
     } catch (e) {
       // Keep previous state; surface error softly
@@ -381,11 +385,11 @@ const LeagueDetailPage = () => {
     }
   };
 
-  const fetchMembers = async ({ shareWithRoster = false } = {}) => {
+  const fetchMembers = async ({ shareWithRoster = false, ttlMs = 10000 } = {}) => {
     try {
       setMembersStatus('loading');
       setMembersError(null);
-      const res = await leaguesAPI.getMembers(id, { ttlMs: 10000 });
+      const res = await leaguesAPI.getMembers(id, { ttlMs });
       const memberData = res.data?.members;
       const list = Array.isArray(memberData) ? memberData : [];
       setMembers(list);
@@ -591,12 +595,57 @@ const LeagueDetailPage = () => {
       await leaguesAPI.createRosterMember(Number(id), name);
       setPlaceholderDisplayName('');
       toast.success('Placeholder member added');
+      clearApiCache();
       await refreshLeagueData();
     } catch (err) {
-      const msg = err.response?.data?.error || 'Failed to add placeholder member';
+      const msg = err.response?.data?.details || err.response?.data?.error || err.message || 'Failed to add placeholder member';
       toast.error(msg);
     } finally {
       setCreatingPlaceholder(false);
+    }
+  };
+
+  const handleRenamePlaceholder = async (rosterId) => {
+    const name = editingPlaceholderName.trim();
+    if (!name) {
+      toast.error('Please enter a placeholder name');
+      return;
+    }
+    try {
+      setSavingPlaceholderId(rosterId);
+      await leaguesAPI.updateRosterMember(Number(id), rosterId, name);
+      toast.success('Placeholder renamed');
+      setEditingPlaceholderId(null);
+      setEditingPlaceholderName('');
+      clearApiCache();
+      await refreshLeagueData();
+    } catch (err) {
+      const msg = err.response?.data?.details || err.response?.data?.error || err.message || 'Failed to rename placeholder';
+      toast.error(msg);
+    } finally {
+      setSavingPlaceholderId(null);
+    }
+  };
+
+  const handleDeletePlaceholder = async (member) => {
+    if (!window.confirm(`Delete placeholder "${member.display_name}" (roster #${member.roster_id})?`)) {
+      return;
+    }
+    try {
+      setDeletingPlaceholderId(member.roster_id);
+      await leaguesAPI.deleteRosterMember(Number(id), member.roster_id);
+      toast.success(`Deleted placeholder "${member.display_name}"`);
+      if (editingPlaceholderId === member.roster_id) {
+        setEditingPlaceholderId(null);
+        setEditingPlaceholderName('');
+      }
+      clearApiCache();
+      await refreshLeagueData();
+    } catch (err) {
+      const msg = err.response?.data?.details || err.response?.data?.error || err.message || 'Failed to delete placeholder';
+      toast.error(msg);
+    } finally {
+      setDeletingPlaceholderId(null);
     }
   };
 
@@ -615,9 +664,10 @@ const LeagueDetailPage = () => {
         delete next[rosterId];
         return next;
       });
+      clearApiCache();
       await refreshLeagueData();
     } catch (err) {
-      const msg = err.response?.data?.error || 'Failed to assign roster entry';
+      const msg = err.response?.data?.details || err.response?.data?.error || err.message || 'Failed to assign roster entry';
       toast.error(msg);
     } finally {
       setAssigningRosterId(null);
@@ -1687,39 +1737,128 @@ const LeagueDetailPage = () => {
                   <div className="text-xs text-gray-500">No unassigned placeholders.</div>
                 ) : (
                   <div className="space-y-2">
-                    {members.filter((m) => !m.user_id).map((m) => (
-                      <div key={m.roster_id} className="flex flex-col gap-2 rounded-md border border-gray-800 p-2">
-                        <div className="text-sm text-blue-400">
-                          <span className="font-medium">{m.display_name}</span>
-                          <span className="text-xs text-gray-500"> (roster #{m.roster_id})</span>
-                        </div>
-                        <div className="flex flex-col sm:flex-row gap-2">
-                          <div className="flex-1 min-w-0">
-                            <UserSearchSelect
-                              value={assignUserByRosterId?.[m.roster_id] || ''}
-                              onValueChange={(userId) => {
-                                const nextUserId = userId ? String(userId) : '';
-                                setAssignUserByRosterId((prev) => ({
-                                  ...(prev || {}),
-                                  [m.roster_id]: nextUserId,
-                                }));
-                              }}
-                              placeholder="Search and select user..."
-                              disabled={assigningRosterId === m.roster_id}
-                              excludeUserIds={members.map((x) => x.user_id).filter(Boolean)}
-                            />
+                    {members.filter((m) => !m.user_id).map((m) => {
+                      const isEditing = editingPlaceholderId === m.roster_id;
+                      const isSaving = savingPlaceholderId === m.roster_id;
+                      const isDeleting = deletingPlaceholderId === m.roster_id;
+                      const matchesPlayed = Number(m.matches_played || 0);
+                      return (
+                        <div key={m.roster_id} className="flex flex-col gap-2 rounded-md border border-gray-800 p-2">
+                          {isEditing ? (
+                            <div className="flex items-center gap-1.5">
+                              <Input
+                                value={editingPlaceholderName}
+                                onChange={(e) => setEditingPlaceholderName(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') handleRenamePlaceholder(m.roster_id);
+                                  if (e.key === 'Escape') {
+                                    setEditingPlaceholderId(null);
+                                    setEditingPlaceholderName('');
+                                  }
+                                }}
+                                disabled={isSaving}
+                                className="h-8 text-sm"
+                                autoFocus
+                              />
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="secondary"
+                                className="h-8 px-2"
+                                disabled={isSaving}
+                                onClick={() => handleRenamePlaceholder(m.roster_id)}
+                                title="Save name"
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                className="h-8 px-2"
+                                disabled={isSaving}
+                                onClick={() => {
+                                  setEditingPlaceholderId(null);
+                                  setEditingPlaceholderName('');
+                                }}
+                                title="Cancel"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </Button>
+                            </div>
+                          ) : (
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="text-sm text-blue-400 truncate">
+                                  <span className="font-medium">{m.display_name}</span>
+                                  <span className="text-xs text-gray-500"> (roster #{m.roster_id})</span>
+                                </div>
+                                <div className="text-[11px] text-gray-500">
+                                  {m.current_elo ?? 1200} ELO · {matchesPlayed} {matchesPlayed === 1 ? 'match' : 'matches'}
+                                  {m.joined_at ? ` · ${format(new Date(m.joined_at), 'PP')}` : ''}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-7 w-7 p-0 text-gray-400 hover:text-white"
+                                  onClick={() => {
+                                    setEditingPlaceholderId(m.roster_id);
+                                    setEditingPlaceholderName(m.display_name || '');
+                                  }}
+                                  disabled={isDeleting || assigningRosterId === m.roster_id}
+                                  title="Rename placeholder"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-7 w-7 p-0 text-red-400 hover:text-red-300 disabled:opacity-35"
+                                  onClick={() => handleDeletePlaceholder(m)}
+                                  disabled={matchesPlayed > 0 || isDeleting || assigningRosterId === m.roster_id}
+                                  title={
+                                    matchesPlayed > 0
+                                      ? 'Cannot delete placeholder with recorded matches'
+                                      : 'Delete placeholder'
+                                  }
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              </div>
+                            </div>
+                          )}
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <div className="flex-1 min-w-0">
+                              <UserSearchSelect
+                                value={assignUserByRosterId?.[m.roster_id] || ''}
+                                onValueChange={(userId) => {
+                                  const nextUserId = userId ? String(userId) : '';
+                                  setAssignUserByRosterId((prev) => ({
+                                    ...(prev || {}),
+                                    [m.roster_id]: nextUserId,
+                                  }));
+                                }}
+                                placeholder="Search and select user..."
+                                disabled={assigningRosterId === m.roster_id || isDeleting}
+                                excludeUserIds={members.map((x) => x.user_id).filter(Boolean)}
+                              />
+                            </div>
+                            <Button
+                              type="button"
+                              onClick={() => handleAssignRoster(m.roster_id)}
+                              disabled={assigningRosterId === m.roster_id || isDeleting}
+                              className="w-full sm:w-auto"
+                            >
+                              {assigningRosterId === m.roster_id ? 'Assigning...' : 'Assign'}
+                            </Button>
                           </div>
-                          <Button
-                            type="button"
-                            onClick={() => handleAssignRoster(m.roster_id)}
-                            disabled={assigningRosterId === m.roster_id}
-                            className="w-full sm:w-auto"
-                          >
-                            {assigningRosterId === m.roster_id ? 'Assigning...' : 'Assign'}
-                          </Button>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

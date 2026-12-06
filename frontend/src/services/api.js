@@ -180,6 +180,8 @@ export const leaguesAPI = {
   setParticipation: (id, isParticipating) => api.post(`/leagues/${id}/participation`, { is_participating: isParticipating }),
   // Roster tools (placeholder members)
   createRosterMember: (id, display_name) => api.post(`/leagues/${id}/roster`, { display_name }),
+  updateRosterMember: (id, rosterId, display_name) => api.put(`/leagues/${id}/roster/${rosterId}`, { display_name }),
+  deleteRosterMember: (id, rosterId) => api.delete(`/leagues/${id}/roster/${rosterId}`),
   assignRosterMember: (id, rosterId, user_id) => api.post(`/leagues/${id}/roster/${rosterId}/assign`, { user_id }),
   getRosterEloHistory: (id, rosterId, params, options) => cachedGet(`/leagues/${id}/roster/${rosterId}/elo-history`, { params }, options),
 };

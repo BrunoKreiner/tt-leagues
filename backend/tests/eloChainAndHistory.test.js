@@ -529,4 +529,70 @@ describe('ELO chaining, history ordering, match history, and recalculation', () 
     expect(runCalls.some((c) => c.sql.includes('INSERT INTO elo_history'))).toBe(true);
     expect(runCalls.some((c) => c.sql.includes('UPDATE league_roster AS lr') && c.sql.includes('?::integer'))).toBe(true);
   });
+
+  test('placeholder roster endpoints prevent duplicate names, allow rename, and allow safe delete only when 0 matches exist', async () => {
+    // Create a placeholder
+    const createRes = await request(app)
+      .post(`/api/leagues/${leagueId}/roster`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ display_name: 'TempPlayer' });
+    expect(createRes.statusCode).toBe(201);
+    const tempRosterId = createRes.body.roster.roster_id;
+
+    // Duplicate name (case-insensitive) should be rejected with 409
+    const dupRes = await request(app)
+      .post(`/api/leagues/${leagueId}/roster`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ display_name: '  tempplayer  ' });
+    expect(dupRes.statusCode).toBe(409);
+
+    // Rename placeholder succeeds
+    const renameRes = await request(app)
+      .put(`/api/leagues/${leagueId}/roster/${tempRosterId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ display_name: 'TempPlayerRenamed' });
+    expect(renameRes.statusCode).toBe(200);
+    expect(renameRes.body.roster.display_name).toBe('TempPlayerRenamed');
+
+    // Rename to an existing member's name is rejected with 409
+    const renameDupRes = await request(app)
+      .put(`/api/leagues/${leagueId}/roster/${tempRosterId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ display_name: alice.username });
+    expect(renameDupRes.statusCode).toBe(409);
+
+    // Delete placeholder with 0 matches succeeds
+    const delRes = await request(app)
+      .delete(`/api/leagues/${leagueId}/roster/${tempRosterId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(delRes.statusCode).toBe(200);
+
+    // Create another placeholder, play a match with it, and verify delete is blocked (400)
+    const create2Res = await request(app)
+      .post(`/api/leagues/${leagueId}/roster`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ display_name: 'MatchedPlaceholder' });
+    expect(create2Res.statusCode).toBe(201);
+    const matchedRosterId = create2Res.body.roster.roster_id;
+
+    const matchRes = await request(app)
+      .post('/api/matches')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        league_id: leagueId,
+        player1_roster_id: matchedRosterId,
+        player2_roster_id: bobRosterId,
+        player1_sets_won: 2,
+        player2_sets_won: 0,
+        player1_points_total: 22,
+        player2_points_total: 10,
+        game_type: 'best_of_3',
+      });
+    expect(matchRes.statusCode).toBe(201);
+
+    const blockedDelRes = await request(app)
+      .delete(`/api/leagues/${leagueId}/roster/${matchedRosterId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(blockedDelRes.statusCode).toBe(400);
+  });
 });
