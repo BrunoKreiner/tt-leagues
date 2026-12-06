@@ -315,4 +315,218 @@ describe('ELO chaining, history ordering, match history, and recalculation', () 
       expect(asc[i].elo_before).toBe(asc[i - 1].elo_after);
     }
   });
+
+  test('weekly consolidation applies all pending accepted matches in chronological order and is idempotent', async () => {
+    const weeklyLeagueRes = await request(app)
+      .post('/api/leagues')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ name: 'Weekly Consolidation League', is_public: true });
+    expect(weeklyLeagueRes.statusCode).toBe(201);
+    const weeklyLeagueId = weeklyLeagueRes.body.league.id;
+
+    const modeRes = await request(app)
+      .put(`/api/leagues/${weeklyLeagueId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ elo_update_mode: 'weekly' });
+    expect(modeRes.statusCode).toBe(200);
+
+    const r1 = await database.run(
+      'INSERT INTO league_roster (league_id, user_id, display_name, current_elo) VALUES (?, ?, ?, ?)',
+      [weeklyLeagueId, alice.id, 'Alice', 1200]
+    );
+    const r2 = await database.run(
+      'INSERT INTO league_roster (league_id, user_id, display_name, current_elo) VALUES (?, ?, ?, ?)',
+      [weeklyLeagueId, bob.id, 'Bob', 1200]
+    );
+
+    // Record 2 matches with explicit chronological dates and accept them (deferred)
+    const m1 = await request(app)
+      .post('/api/matches')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        league_id: weeklyLeagueId,
+        player1_roster_id: r1.id,
+        player2_roster_id: r2.id,
+        player1_sets_won: 2,
+        player2_sets_won: 0,
+        player1_points_total: 22,
+        player2_points_total: 10,
+        game_type: 'best_of_3',
+        played_at: '2026-10-01T10:00:00.000Z',
+      });
+    expect(m1.statusCode).toBe(201);
+
+    const m2 = await request(app)
+      .post('/api/matches')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        league_id: weeklyLeagueId,
+        player1_roster_id: r1.id,
+        player2_roster_id: r2.id,
+        player1_sets_won: 2,
+        player2_sets_won: 1,
+        player1_points_total: 31,
+        player2_points_total: 25,
+        game_type: 'best_of_3',
+        played_at: '2026-10-08T10:00:00.000Z',
+      });
+    expect(m2.statusCode).toBe(201);
+
+    const acceptAllRes = await request(app)
+      .post(`/api/matches/leagues/${weeklyLeagueId}/accept-all`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(acceptAllRes.statusCode).toBe(200);
+    expect(acceptAllRes.body.accepted).toBe(2);
+
+    // Before consolidation, current_elo must still be 1200
+    const beforeRow = await database.get('SELECT current_elo FROM league_roster WHERE id = ?', [r1.id]);
+    expect(beforeRow.current_elo).toBe(1200);
+
+    // Consolidate all weekly matches at once
+    const consRes = await request(app)
+      .post(`/api/matches/leagues/${weeklyLeagueId}/consolidate`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(consRes.statusCode).toBe(200);
+    expect(consRes.body.applied).toBe(2);
+
+    // Expected sequential chain
+    const e1 = calculateNewElos(1200, 1200, 22, 10, true, 2, 0);
+    const e2 = calculateNewElos(e1.newRating1, e1.newRating2, 31, 25, true, 2, 1);
+
+    const afterR1 = await database.get('SELECT current_elo FROM league_roster WHERE id = ?', [r1.id]);
+    const afterR2 = await database.get('SELECT current_elo FROM league_roster WHERE id = ?', [r2.id]);
+    expect(afterR1.current_elo).toBe(e2.newRating1);
+    expect(afterR2.current_elo).toBe(e2.newRating2);
+
+    // Calling consolidate again should report nothing left to consolidate
+    const consAgainRes = await request(app)
+      .post(`/api/matches/leagues/${weeklyLeagueId}/consolidate`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(consAgainRes.statusCode).toBe(400);
+  });
+
+  test('recalculate-elo succeeds even if a player from an older match has no active roster row', async () => {
+    const leaveLeagueRes = await request(app)
+      .post('/api/leagues')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ name: 'Left Player League', is_public: true });
+    expect(leaveLeagueRes.statusCode).toBe(201);
+    const leaveLeagueId = leaveLeagueRes.body.league.id;
+
+    const rAlice = await database.run(
+      'INSERT INTO league_roster (league_id, user_id, display_name, current_elo) VALUES (?, ?, ?, ?)',
+      [leaveLeagueId, alice.id, 'Alice', 1200]
+    );
+    const rBob = await database.run(
+      'INSERT INTO league_roster (league_id, user_id, display_name, current_elo) VALUES (?, ?, ?, ?)',
+      [leaveLeagueId, bob.id, 'Bob', 1200]
+    );
+
+    const mRes = await request(app)
+      .post('/api/matches')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        league_id: leaveLeagueId,
+        player1_roster_id: rAlice.id,
+        player2_roster_id: rBob.id,
+        player1_sets_won: 2,
+        player2_sets_won: 0,
+        player1_points_total: 22,
+        player2_points_total: 12,
+        game_type: 'best_of_3',
+      });
+    expect(mRes.statusCode).toBe(201);
+    const acceptRes = await request(app)
+      .post(`/api/matches/${mRes.body.match.id}/accept`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(acceptRes.statusCode).toBe(200);
+
+    // Simulate legacy/left-player match where player2 has no active league_roster row
+    await database.run('UPDATE matches SET player2_roster_id = NULL WHERE id = ?', [mRes.body.match.id]);
+    await database.run('UPDATE elo_history SET roster_id = NULL WHERE roster_id = ?', [rBob.id]);
+    await database.run('DELETE FROM league_roster WHERE id = ?', [rBob.id]);
+    await database.run('UPDATE league_roster SET current_elo = 999 WHERE id = ?', [rAlice.id]);
+
+    const applyRes = await request(app)
+      .post(`/api/matches/leagues/${leaveLeagueId}/recalculate-elo?dry_run=false&reset_base=true`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(applyRes.statusCode).toBe(200);
+    expect(applyRes.body.matches_replayed).toBe(1);
+
+    const expected = calculateNewElos(1200, 1200, 22, 12, true, 2, 0);
+    const aliceRow = await database.get('SELECT current_elo FROM league_roster WHERE id = ?', [rAlice.id]);
+    expect(aliceRow.current_elo).toBe(expected.newRating1);
+  });
+
+  test('rebuildLeagueEloChain batches Postgres writes into minimal SQL queries for 106 matches', async () => {
+    const { rebuildLeagueEloChain } = require('../src/utils/eloChain');
+
+    const rosterRows = Array.from({ length: 16 }, (_, idx) => ({
+      id: idx + 1,
+      user_id: idx < 12 ? idx + 100 : null, // mix of real users and placeholders (null user_id)
+      display_name: `Player ${idx + 1}`,
+      current_elo: 1200,
+    }));
+
+    const matches = Array.from({ length: 106 }, (_, idx) => {
+      const p1 = rosterRows[idx % 16];
+      const p2 = rosterRows[(idx + 3) % 16];
+      return {
+        id: idx + 1,
+        league_id: 4,
+        player1_id: p1.user_id,
+        player2_id: p2.user_id,
+        player1_roster_id: p1.id,
+        player2_roster_id: p2.id,
+        player1_sets_won: idx % 2 === 0 ? 2 : 1,
+        player2_sets_won: idx % 2 === 0 ? 1 : 2,
+        player1_points_total: 25,
+        player2_points_total: 22,
+        player1_elo_before: 1200,
+        player2_elo_before: 1200,
+        player1_elo_after: 1200,
+        player2_elo_after: 1200,
+        played_at: idx % 10 === 0 ? null : new Date(Date.UTC(2026, 0, 1 + idx)).toISOString(),
+        accepted_at: null,
+        created_at: new Date(Date.UTC(2026, 0, 1 + idx)).toISOString(),
+        elo_applied: true,
+        elo_applied_at: null,
+        player1_name: p1.display_name,
+        player2_name: p2.display_name,
+      };
+    });
+
+    const runCalls = [];
+    const mockTx = {
+      all: jest.fn(async (sql) => {
+        if (sql.includes('FROM matches m')) return matches;
+        if (sql.includes('FROM league_roster')) return rosterRows;
+        if (sql.includes('FROM elo_history')) return [];
+        return [];
+      }),
+      run: jest.fn(async (sql, params = []) => {
+        // Every SQL query must have exact placeholder count matching params length
+        const placeholderCount = (sql.match(/\?/g) || []).length;
+        expect(placeholderCount).toBe(params.length);
+        runCalls.push({ sql, params });
+        return { changes: 1 };
+      }),
+    };
+
+    const report = await rebuildLeagueEloChain(mockTx, 4, {
+      includeUnappliedAccepted: true,
+      resetBaseToDefault: true,
+      dryRun: false,
+      isPg: true,
+    });
+
+    expect(report.matches_replayed).toBe(106);
+    // Expected batched writes for 106 matches (CHUNK_SIZE=100):
+    // 1 DELETE elo_history + 2 UPDATE matches + 3 INSERT elo_history (212 rows) + 1 UPDATE league_roster = 7 queries!
+    expect(runCalls.length).toBeLessThanOrEqual(8);
+    expect(runCalls[0].sql).toMatch(/^DELETE FROM elo_history/i);
+    expect(runCalls.some((c) => c.sql.includes('UPDATE matches AS m') && c.sql.includes('?::integer'))).toBe(true);
+    expect(runCalls.some((c) => c.sql.includes('INSERT INTO elo_history'))).toBe(true);
+    expect(runCalls.some((c) => c.sql.includes('UPDATE league_roster AS lr') && c.sql.includes('?::integer'))).toBe(true);
+  });
 });

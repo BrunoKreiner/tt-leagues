@@ -1902,7 +1902,7 @@ const LeagueDetailPage = () => {
                       clearApiCache();
                       await Promise.all([refreshLeagueData(), fetchMatches()]);
                     } catch (e) {
-                      toast.error(e?.response?.data?.error || t('leagues.consolidationError'));
+                      toast.error(e?.response?.data?.details || e?.response?.data?.error || e?.message || t('leagues.consolidationError'));
                     } finally {
                       setConsolidating(false);
                     }
@@ -1936,7 +1936,7 @@ const LeagueDetailPage = () => {
                         setEloAuditReport(res.data);
                         toast.success(res.data?.message || 'ELO check complete');
                       } catch (e) {
-                        toast.error(e?.response?.data?.error || 'Failed to check ELOs');
+                        toast.error(e?.response?.data?.details || e?.response?.data?.error || e?.message || 'Failed to check ELOs');
                       } finally {
                         setEloAuditLoading(false);
                       }
@@ -2024,7 +2024,7 @@ const LeagueDetailPage = () => {
                             clearApiCache();
                             await Promise.all([refreshLeagueData(), fetchMatches()]);
                           } catch (e) {
-                            toast.error(e?.response?.data?.error || 'Failed to recalculate ELOs');
+                            toast.error(e?.response?.data?.details || e?.response?.data?.error || e?.message || 'Failed to recalculate ELOs');
                           } finally {
                             setEloRepairing(false);
                           }
