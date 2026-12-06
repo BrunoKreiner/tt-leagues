@@ -153,7 +153,7 @@ export default function MatchesPage() {
             </Button>
           )}
           <Button asChild className="shrink-0">
-            <Link to="/app/matches/record">{t('cta.recordMatch')}</Link>
+            <Link to="/app/quick-match">{t('cta.recordMatch')}</Link>
           </Button>
         </div>
       </div>
