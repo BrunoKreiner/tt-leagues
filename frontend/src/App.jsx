@@ -24,7 +24,6 @@ const MatchesPage = lazyWithReload(() => import('./pages/MatchesPage'));
 const ProfilePage = lazyWithReload(() => import('./pages/ProfilePage'));
 const AdminPage = lazyWithReload(() => import('./pages/AdminPage'));
 const NotificationsPage = lazyWithReload(() => import('./pages/NotificationsPage'));
-const RecordMatchPage = lazyWithReload(() => import('./pages/RecordMatchPage'));
 const MatchDetailPage = lazyWithReload(() => import('./pages/MatchDetailPage'));
 const QuickMatchPage = lazyWithReload(() => import('./pages/QuickMatchPage'));
 const TtcBadenWettingenWikiPage = lazyWithReload(() => import('./pages/TtcBadenWettingenWikiPage'));
@@ -149,7 +148,7 @@ function AppRoutes() {
           <Route path="leagues" element={<LeaguesPage />} />
           <Route path="leagues/:id" element={<LeagueDetailPage />} />
           <Route path="matches" element={<MatchesPage />} />
-          <Route path="matches/record" element={<RecordMatchPage />} />
+          <Route path="matches/record" element={<Navigate to="/app/quick-match" replace />} />
           <Route path="quick-match" element={<QuickMatchPage />} />
           <Route path="matches/:id" element={<MatchDetailPage />} />
           <Route path="notifications" element={<NotificationsPage />} />
@@ -166,7 +165,7 @@ function AppRoutes() {
         <Route path="/dashboard" element={<Navigate to="/app/dashboard" replace />} />
         <Route path="/leagues/:id" element={<Navigate to="/app/leagues/:id" replace />} />
         <Route path="/matches" element={<Navigate to="/app/matches" replace />} />
-        <Route path="/matches/record" element={<Navigate to="/app/matches/record" replace />} />
+        <Route path="/matches/record" element={<Navigate to="/app/quick-match" replace />} />
         <Route path="/matches/:id" element={<Navigate to="/app/matches/:id" replace />} />
         <Route path="/notifications" element={<Navigate to="/app/notifications" replace />} />
         <Route path="/profile" element={<Navigate to="/app/profile" replace />} />
