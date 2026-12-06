@@ -1,6 +1,6 @@
 import { useEffect, useState, useMemo, useRef } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
-import { leaguesAPI, matchesAPI, badgesAPI } from '@/services/api';
+import { leaguesAPI, matchesAPI, badgesAPI, clearApiCache } from '@/services/api';
 import LoadingSpinner from '@/components/ui/LoadingSpinner';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -99,6 +99,10 @@ const LeagueDetailPage = () => {
   const [showQuickMatch, setShowQuickMatch] = useState(false);
 
   const [consolidating, setConsolidating] = useState(false);
+  const [eloAuditLoading, setEloAuditLoading] = useState(false);
+  const [eloRepairing, setEloRepairing] = useState(false);
+  const [eloAuditReport, setEloAuditReport] = useState(null);
+  const [resetBaseTo1200, setResetBaseTo1200] = useState(false);
 
   // Award badge (league admins + site admins)
   const [badges, setBadges] = useState([]);
@@ -182,16 +186,23 @@ const LeagueDetailPage = () => {
         const snapshotLeaderboard = Array.isArray(leagueData.leaderboard) ? leagueData.leaderboard : [];
         setLeaderboard(snapshotLeaderboard);
         const paginationData = leagueData.leaderboard_pagination;
-        if (
-          paginationData &&
-          typeof paginationData.page === 'number' &&
-          typeof paginationData.pages === 'number' &&
-          typeof paginationData.total === 'number' &&
-          typeof paginationData.limit === 'number'
-        ) {
-          setLeaderboardPagination(paginationData);
+        if (paginationData) {
+          const parsedPage = Number(paginationData.page);
+          const parsedPages = Number(paginationData.pages);
+          const parsedTotal = Number(paginationData.total);
+          const parsedLimit = Number(paginationData.limit);
+          if (
+            Number.isFinite(parsedPage) &&
+            Number.isFinite(parsedPages) &&
+            Number.isFinite(parsedTotal) &&
+            Number.isFinite(parsedLimit)
+          ) {
+            setLeaderboardPagination({ page: parsedPage, pages: parsedPages, total: parsedTotal, limit: parsedLimit });
+          } else {
+            setLeaderboardPagination({ page: 1, pages: 1, total: snapshotLeaderboard.length, limit: 20 });
+          }
         } else {
-          setLeaderboardPagination({ page: 1, pages: 1, total: 0, limit: 20 });
+          setLeaderboardPagination({ page: 1, pages: 1, total: snapshotLeaderboard.length, limit: 20 });
         }
         setLeaderboardStatus('loaded');
       } catch (err) {
@@ -298,16 +309,23 @@ const LeagueDetailPage = () => {
       const snapshotLeaderboard = Array.isArray(leagueData.leaderboard) ? leagueData.leaderboard : [];
       setLeaderboard(snapshotLeaderboard);
       const paginationData = leagueData.leaderboard_pagination;
-      if (
-        paginationData &&
-        typeof paginationData.page === 'number' &&
-        typeof paginationData.pages === 'number' &&
-        typeof paginationData.total === 'number' &&
-        typeof paginationData.limit === 'number'
-      ) {
-        setLeaderboardPagination(paginationData);
+      if (paginationData) {
+        const parsedPage = Number(paginationData.page);
+        const parsedPages = Number(paginationData.pages);
+        const parsedTotal = Number(paginationData.total);
+        const parsedLimit = Number(paginationData.limit);
+        if (
+          Number.isFinite(parsedPage) &&
+          Number.isFinite(parsedPages) &&
+          Number.isFinite(parsedTotal) &&
+          Number.isFinite(parsedLimit)
+        ) {
+          setLeaderboardPagination({ page: parsedPage, pages: parsedPages, total: parsedTotal, limit: parsedLimit });
+        } else {
+          setLeaderboardPagination({ page: 1, pages: 1, total: snapshotLeaderboard.length, limit: 20 });
+        }
       } else {
-        setLeaderboardPagination({ page: 1, pages: 1, total: 0, limit: 20 });
+        setLeaderboardPagination({ page: 1, pages: 1, total: snapshotLeaderboard.length, limit: 20 });
       }
       setLeaderboardStatus('loaded');
       await fetchEloRange({ ttlMs: 0 });
@@ -332,18 +350,26 @@ const LeagueDetailPage = () => {
       setLeaderboardError(null);
       const res = await leaguesAPI.getLeaderboard(id, { page, limit: 20 }, { ttlMs: 10000 });
       const leaderboardData = res.data?.leaderboard;
-      setLeaderboard(Array.isArray(leaderboardData) ? leaderboardData : []);
+      const list = Array.isArray(leaderboardData) ? leaderboardData : [];
+      setLeaderboard(list);
       const paginationData = res.data?.pagination;
-      if (
-        paginationData &&
-        typeof paginationData.page === 'number' &&
-        typeof paginationData.pages === 'number' &&
-        typeof paginationData.total === 'number' &&
-        typeof paginationData.limit === 'number'
-      ) {
-        setLeaderboardPagination(paginationData);
+      if (paginationData) {
+        const parsedPage = Number(paginationData.page);
+        const parsedPages = Number(paginationData.pages);
+        const parsedTotal = Number(paginationData.total);
+        const parsedLimit = Number(paginationData.limit);
+        if (
+          Number.isFinite(parsedPage) &&
+          Number.isFinite(parsedPages) &&
+          Number.isFinite(parsedTotal) &&
+          Number.isFinite(parsedLimit)
+        ) {
+          setLeaderboardPagination({ page: parsedPage, pages: parsedPages, total: parsedTotal, limit: parsedLimit });
+        } else {
+          setLeaderboardPagination({ page: 1, pages: 1, total: list.length, limit: 20 });
+        }
       } else {
-        setLeaderboardPagination({ page: 1, pages: 1, total: 0, limit: 20 });
+        setLeaderboardPagination({ page: 1, pages: 1, total: list.length, limit: 20 });
       }
       setLeaderboardStatus('loaded');
     } catch (e) {
@@ -1081,25 +1107,27 @@ const LeagueDetailPage = () => {
                       {m.elo_applied ? (
                         <>
                           <span className={`text-xs font-medium ${player1Won ? 'text-green-400' : player2Won ? 'text-red-400' : 'text-gray-400'}`}>
-                            {m.player1_elo_before || 'N/A'}
-                            {m.player1_elo_after && m.player1_elo_before && (
-                              <span className={m.player1_elo_after > m.player1_elo_before ? 'text-green-400' : 'text-red-400'}>
-                                {m.player1_elo_after > m.player1_elo_before ? ' (+' : ' ('}
-                                {m.player1_elo_after - m.player1_elo_before}
-                                {m.player1_elo_after > m.player1_elo_before ? ')' : ')'}
-                              </span>
-                            )}
+                            {m.player1_elo_before ?? 'N/A'}
+                            {m.player1_elo_after != null && m.player1_elo_before != null && (() => {
+                              const d1 = m.player1_elo_after - m.player1_elo_before;
+                              return (
+                                <span className={d1 > 0 ? 'text-green-400' : d1 < 0 ? 'text-red-400' : 'text-gray-400'}>
+                                  {d1 > 0 ? ` (+${d1})` : ` (${d1})`}
+                                </span>
+                              );
+                            })()}
                           </span>
                           <span className="text-gray-500 text-xs">vs</span>
                           <span className={`text-xs font-medium ${player2Won ? 'text-green-400' : player1Won ? 'text-red-400' : 'text-gray-400'}`}>
-                            {m.player2_elo_before || 'N/A'}
-                            {m.player2_elo_after && m.player2_elo_before && (
-                              <span className={m.player2_elo_after > m.player2_elo_before ? 'text-green-400' : 'text-red-400'}>
-                                {m.player2_elo_after > m.player2_elo_before ? ' (+' : ' ('}
-                                {m.player2_elo_after - m.player2_elo_before}
-                                {m.player2_elo_after > m.player2_elo_before ? ')' : ')'}
-                              </span>
-                            )}
+                            {m.player2_elo_before ?? 'N/A'}
+                            {m.player2_elo_after != null && m.player2_elo_before != null && (() => {
+                              const d2 = m.player2_elo_after - m.player2_elo_before;
+                              return (
+                                <span className={d2 > 0 ? 'text-green-400' : d2 < 0 ? 'text-red-400' : 'text-gray-400'}>
+                                  {d2 > 0 ? ` (+${d2})` : ` (${d2})`}
+                                </span>
+                              );
+                            })()}
                           </span>
                         </>
                       ) : (
@@ -1860,7 +1888,7 @@ const LeagueDetailPage = () => {
                 </Button>
               </div>
 
-              {/* ELO Consolidation */}
+              {/* ELO Consolidation & Recalculation */}
               <div className="space-y-2">
                 <h4 className="text-sm font-medium text-gray-300">ELO Management</h4>
                 <Button
@@ -1871,7 +1899,8 @@ const LeagueDetailPage = () => {
                       setConsolidating(true);
                       const res = await matchesAPI.consolidateLeague(id);
                       toast.success(res.data?.message || t('leagues.consolidationComplete'));
-                      await refreshLeagueData();
+                      clearApiCache();
+                      await Promise.all([refreshLeagueData(), fetchMatches()]);
                     } catch (e) {
                       toast.error(e?.response?.data?.error || t('leagues.consolidationError'));
                     } finally {
@@ -1882,6 +1911,135 @@ const LeagueDetailPage = () => {
                 >
                   {consolidating ? t('leagues.consolidating') : 'Consolidate ELO'}
                 </Button>
+
+                <div className="pt-2 border-t border-gray-800 space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-xs text-gray-400">
+                    <label htmlFor="reset-base-elo-toggle" className="cursor-pointer">
+                      Reset base ELO to 1200
+                    </label>
+                    <Switch
+                      id="reset-base-elo-toggle"
+                      checked={resetBaseTo1200}
+                      onCheckedChange={setResetBaseTo1200}
+                    />
+                  </div>
+                  <Button
+                    variant="outline"
+                    disabled={eloAuditLoading || eloRepairing}
+                    onClick={async () => {
+                      try {
+                        setEloAuditLoading(true);
+                        const res = await matchesAPI.recalculateLeagueElo(id, {
+                          dry_run: true,
+                          reset_base: resetBaseTo1200,
+                        });
+                        setEloAuditReport(res.data);
+                        toast.success(res.data?.message || 'ELO check complete');
+                      } catch (e) {
+                        toast.error(e?.response?.data?.error || 'Failed to check ELOs');
+                      } finally {
+                        setEloAuditLoading(false);
+                      }
+                    }}
+                    className="w-full"
+                  >
+                    {eloAuditLoading ? 'Checking ELOs...' : 'Check ELOs (Dry Run)'}
+                  </Button>
+
+                  {eloAuditReport && (
+                    <div className="rounded-md border border-gray-800 bg-gray-900/50 p-3 space-y-2 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-gray-200">
+                          {eloAuditReport.matches_changed} of {eloAuditReport.matches_replayed} matches differ
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setEloAuditReport(null)}
+                          className="text-gray-400 hover:text-gray-200"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+
+                      {Array.isArray(eloAuditReport.roster_diffs) && eloAuditReport.roster_diffs.some((r) => r.diff !== 0) && (
+                        <div className="space-y-1 max-h-40 overflow-y-auto border-t border-gray-800 pt-2">
+                          <div className="text-[11px] uppercase tracking-wider text-gray-400">Player ELO Changes</div>
+                          {eloAuditReport.roster_diffs
+                            .filter((r) => r.diff !== 0)
+                            .map((r) => (
+                              <div key={r.roster_id} className="flex items-center justify-between gap-2 tabular-nums">
+                                <span className="truncate text-gray-300">{r.display_name}</span>
+                                <span className="shrink-0">
+                                  {r.old_elo} → <span className="text-white font-medium">{r.new_elo}</span>{' '}
+                                  <span className={r.diff > 0 ? 'text-green-400' : 'text-red-400'}>
+                                    ({r.diff > 0 ? `+${r.diff}` : r.diff})
+                                  </span>
+                                </span>
+                              </div>
+                            ))}
+                        </div>
+                      )}
+
+                      {Array.isArray(eloAuditReport.match_diffs) && eloAuditReport.match_diffs.some((m) => m.changed) && (
+                        <div className="space-y-1 max-h-48 overflow-y-auto border-t border-gray-800 pt-2">
+                          <div className="text-[11px] uppercase tracking-wider text-gray-400">
+                            Changed Matches (newest first)
+                          </div>
+                          {[...eloAuditReport.match_diffs]
+                            .filter((m) => m.changed)
+                            .reverse()
+                            .slice(0, 25)
+                            .map((m) => (
+                              <div key={m.match_id} className="border-b border-gray-800/60 pb-1 last:border-0">
+                                <div className="text-gray-200 truncate">
+                                  #{m.match_id} {m.player1_name} {m.score} {m.player2_name}
+                                </div>
+                                <div className="text-[11px] text-gray-400 tabular-nums">
+                                  Old: {m.old.p1_before ?? '?'}→{m.old.p1_after ?? '?'} / {m.old.p2_before ?? '?'}→{m.old.p2_after ?? '?'}
+                                </div>
+                                <div className="text-[11px] text-blue-300 tabular-nums">
+                                  New: {m.new.p1_before}→{m.new.p1_after} ({m.new.p1_change >= 0 ? `+${m.new.p1_change}` : m.new.p1_change}) / {m.new.p2_before}→{m.new.p2_after} ({m.new.p2_change >= 0 ? `+${m.new.p2_change}` : m.new.p2_change})
+                                </div>
+                              </div>
+                            ))}
+                        </div>
+                      )}
+
+                      <Button
+                        variant={eloAuditReport.matches_changed > 0 ? 'default' : 'outline'}
+                        size="sm"
+                        disabled={eloRepairing}
+                        onClick={async () => {
+                          if (!window.confirm(`Recalculate and update ELO for ${eloAuditReport.matches_replayed} matches in this league?`)) {
+                            return;
+                          }
+                          try {
+                            setEloRepairing(true);
+                            const res = await matchesAPI.recalculateLeagueElo(id, {
+                              dry_run: false,
+                              reset_base: resetBaseTo1200,
+                            });
+                            toast.success(res.data?.message || 'League ELOs recalculated');
+                            setEloAuditReport(null);
+                            clearApiCache();
+                            await Promise.all([refreshLeagueData(), fetchMatches()]);
+                          } catch (e) {
+                            toast.error(e?.response?.data?.error || 'Failed to recalculate ELOs');
+                          } finally {
+                            setEloRepairing(false);
+                          }
+                        }}
+                        className="w-full"
+                      >
+                        {eloRepairing
+                          ? 'Recalculating...'
+                          : eloAuditReport.matches_changed > 0
+                            ? 'Apply ELO Repair'
+                            : 'Rebuild ELO History'}
+                      </Button>
+                    </div>
+                  )}
+                </div>
               </div>
 
             </CardContent>

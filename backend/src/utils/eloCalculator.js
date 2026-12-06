@@ -26,34 +26,43 @@ function calculateExpectedScore(rating1, rating2) {
  */
 function calculateNewElos(rating1, rating2, pointsWon1, pointsWon2, didPlayer1Win, setsWonP1, setsWonP2) {
     const K = 46; // Fixed K-factor
-    
+
+    const r1 = Number(rating1);
+    const r2 = Number(rating2);
+    const p1Points = Math.max(0, Number(pointsWon1) || 0);
+    const p2Points = Math.max(0, Number(pointsWon2) || 0);
+    const p1Sets = Math.max(0, Number(setsWonP1) || 0);
+    const p2Sets = Math.max(0, Number(setsWonP2) || 0);
+
     // Format multiplier based on sets needed to win
-    const setsNeededToWin = Math.max(setsWonP1, setsWonP2);
+    const setsNeededToWin = Math.max(p1Sets, p2Sets);
     const formatMultiplier = {
         4: 1.0,    // Best of 7
         3: 0.8,    // Best of 5
         2: 0.64,   // Best of 3
         1: 0.512   // Best of 1
     }[setsNeededToWin] || 0.512;
-    
-    const matchFormat = {4: 7, 3: 5, 2: 3, 1: 1}[setsNeededToWin] || 1;
-    
+
     // Calculate expected score
-    const expectedScore1 = 1 / (1 + Math.pow(10, (rating2 - rating1) / 400));
-    
-    // Points modifier (limited impact)
-    const totalPoints = pointsWon1 + pointsWon2;
-    const pointsRatio1 = totalPoints > 0 ? pointsWon1 / totalPoints : 0.5;
-    const pointsFactor = 1 + (pointsRatio1 - 0.5) * 0.7; // Max ±35% impact
-    
-    // Symmetric rating change calculation
+    const expectedScore1 = 1 / (1 + Math.pow(10, (r2 - r1) / 400));
+
+    // Points modifier based on the WINNER's share of total points (symmetric under P1 <-> P2 swap)
+    const totalPoints = p1Points + p2Points;
+    const winnerPoints = didPlayer1Win ? p1Points : p2Points;
+    const winnerPointsRatio = totalPoints > 0 ? winnerPoints / totalPoints : 0.5;
+    const pointsFactor = 1 + (winnerPointsRatio - 0.5) * 0.7; // Max ±35% impact (0.65x to 1.35x)
+
+    // Symmetric zero-sum rating change calculation (round half away from zero)
     const actualScore = didPlayer1Win ? 1 : 0;
-    const ratingChange = K * formatMultiplier * pointsFactor * (actualScore - expectedScore1);
-    
+    const rawChange = K * formatMultiplier * pointsFactor * (actualScore - expectedScore1);
+    const roundedChange = rawChange === 0
+        ? 0
+        : Math.sign(rawChange) * Math.round(Math.abs(rawChange));
+
     return {
-        newRating1: Math.round(rating1 + ratingChange),
-        newRating2: Math.round(rating2 - ratingChange),
-        ratingChange: Math.round(ratingChange),
+        newRating1: r1 + roundedChange,
+        newRating2: r2 - roundedChange,
+        ratingChange: roundedChange,
         expectedScore1: expectedScore1,
         pointsFactor: pointsFactor,
         formatMultiplier: formatMultiplier

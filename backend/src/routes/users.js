@@ -164,7 +164,7 @@ router.get('/:id', authenticateToken, validateId, async (req, res) => {
             JOIN league_roster r1 ON m.player1_roster_id = r1.id
             JOIN league_roster r2 ON m.player2_roster_id = r2.id
             WHERE (r1.user_id = ? OR r2.user_id = ?) AND m.is_accepted = ?
-            ORDER BY m.played_at DESC
+            ORDER BY COALESCE(m.played_at, m.created_at) DESC, m.id DESC
             LIMIT 10
         `, [userId, userId, true]);
         
@@ -487,25 +487,25 @@ router.get('/:id/timeline-stats', authenticateToken, validateId, async (req, res
         if (isPg) {
             eloQuery = `
                 SELECT 
-                    TO_CHAR(DATE_TRUNC('month', m.played_at), 'YYYY-MM') as month,
+                    TO_CHAR(DATE_TRUNC('month', COALESCE(m.played_at, eh.recorded_at)), 'YYYY-MM') as month,
                     AVG(eh.elo_after) as avg_elo
                 FROM elo_history eh
-                JOIN matches m ON eh.match_id = m.id
+                LEFT JOIN matches m ON eh.match_id = m.id
                 WHERE eh.user_id = ?
-                  AND m.played_at IS NOT NULL
-                GROUP BY DATE_TRUNC('month', m.played_at)
+                  AND COALESCE(m.played_at, eh.recorded_at) IS NOT NULL
+                GROUP BY DATE_TRUNC('month', COALESCE(m.played_at, eh.recorded_at))
                 ORDER BY month ASC
             `;
         } else {
             eloQuery = `
                 SELECT 
-                    strftime('%Y-%m', m.played_at) as month,
+                    strftime('%Y-%m', COALESCE(m.played_at, eh.recorded_at)) as month,
                     AVG(eh.elo_after) as avg_elo
                 FROM elo_history eh
-                JOIN matches m ON eh.match_id = m.id
+                LEFT JOIN matches m ON eh.match_id = m.id
                 WHERE eh.user_id = ?
-                  AND m.played_at IS NOT NULL
-                GROUP BY strftime('%Y-%m', m.played_at)
+                  AND COALESCE(m.played_at, eh.recorded_at) IS NOT NULL
+                GROUP BY strftime('%Y-%m', COALESCE(m.played_at, eh.recorded_at))
                 ORDER BY month ASC
             `;
         }
@@ -642,40 +642,42 @@ router.get('/:id/elo-history', optionalAuth, validateId, validatePagination, asy
             }
         }
         
-        // Build query for ELO history
-        // Use match-level player_id fields which are always populated, not roster IDs
-        // This works even after a user leaves (roster deleted)
+        // Build query for ELO history.
+        // Match side via roster_id first (handles formerly-placeholder matches) with fallback to user_id
+        // (works even after a user leaves and their roster row is deleted).
+        // Order by eh.id DESC so the chain order is always exact and deterministic even when
+        // recorded_at timestamps tie (e.g. after batch consolidation or ELO repair).
         let query = `
             SELECT 
-                eh.recorded_at, eh.elo_before, eh.elo_after, 
+                eh.id, eh.roster_id, eh.recorded_at, eh.elo_before, eh.elo_after, 
                 (eh.elo_after - eh.elo_before) as elo_change,
                 eh.match_id, m.played_at,
                 COALESCE(opp_roster.display_name, opp_user.username, 'Unknown') as opponent_display_name,
                 CASE 
-                    WHEN m.player1_id = ? THEN m.player1_sets_won
+                    WHEN (eh.roster_id IS NOT NULL AND m.player1_roster_id = eh.roster_id) OR m.player1_id = ? THEN m.player1_sets_won
                     ELSE m.player2_sets_won
                 END as user_sets_won,
                 CASE 
-                    WHEN m.player1_id = ? THEN m.player2_sets_won
+                    WHEN (eh.roster_id IS NOT NULL AND m.player1_roster_id = eh.roster_id) OR m.player1_id = ? THEN m.player2_sets_won
                     ELSE m.player1_sets_won
                 END as opponent_sets_won,
                 CASE 
-                    WHEN (m.player1_id = ? AND m.player1_sets_won > m.player2_sets_won) OR
-                         (m.player2_id = ? AND m.player2_sets_won > m.player1_sets_won) THEN 'W'
-                    WHEN m.winner_id IS NOT NULL THEN 'L'
+                    WHEN (((eh.roster_id IS NOT NULL AND m.player1_roster_id = eh.roster_id) OR m.player1_id = ?) AND m.player1_sets_won > m.player2_sets_won) OR
+                         (((eh.roster_id IS NOT NULL AND m.player2_roster_id = eh.roster_id) OR m.player2_id = ?) AND m.player2_sets_won > m.player1_sets_won) THEN 'W'
+                    WHEN m.player1_sets_won != m.player2_sets_won THEN 'L'
                     ELSE 'D'
                 END as result
             FROM elo_history eh
             JOIN matches m ON eh.match_id = m.id
             LEFT JOIN league_roster opp_roster ON (
                 CASE
-                    WHEN m.player1_id = ? THEN m.player2_roster_id
+                    WHEN (eh.roster_id IS NOT NULL AND m.player1_roster_id = eh.roster_id) OR m.player1_id = ? THEN m.player2_roster_id
                     ELSE m.player1_roster_id
                 END = opp_roster.id
             )
             LEFT JOIN users opp_user ON (
                 CASE
-                    WHEN m.player1_id = ? THEN m.player2_id
+                    WHEN (eh.roster_id IS NOT NULL AND m.player1_roster_id = eh.roster_id) OR m.player1_id = ? THEN m.player2_id
                     ELSE m.player1_id
                 END = opp_user.id
             )
@@ -692,15 +694,18 @@ router.get('/:id/elo-history', optionalAuth, validateId, validatePagination, asy
         `;
         
         const totalCount = await database.get(countQuery, [userId, league_id]);
+        const total = Number(totalCount?.count) || 0;
         
-        // Get paginated results
-        query += ` ORDER BY eh.recorded_at DESC LIMIT ? OFFSET ?`;
+        // Get paginated results in exact reverse chain order
+        query += ` ORDER BY eh.id DESC LIMIT ? OFFSET ?`;
         params.push(limit, offset);
         
         const items = await database.all(query, params);
         
         res.json({
             items: items.map(item => ({
+                id: item.id,
+                roster_id: item.roster_id,
                 recorded_at: item.recorded_at,
                 elo_before: item.elo_before,
                 elo_after: item.elo_after,
@@ -715,8 +720,8 @@ router.get('/:id/elo-history', optionalAuth, validateId, validatePagination, asy
             pagination: {
                 page,
                 limit,
-                total: totalCount.count,
-                pages: Math.ceil(totalCount.count / limit)
+                total,
+                pages: Math.ceil(total / limit)
             }
         });
     } catch (error) {
@@ -795,8 +800,9 @@ router.get('/profile/:username', async (req, res) => {
                 END as result,
                 m.played_at,
                 CASE 
-                    WHEN m.player1_roster_id = me.id THEN (m.player1_elo_after - m.player1_elo_before)
-                    ELSE (m.player2_elo_after - m.player2_elo_before)
+                    WHEN m.elo_applied = ? AND m.player1_roster_id = me.id THEN (m.player1_elo_after - m.player1_elo_before)
+                    WHEN m.elo_applied = ? THEN (m.player2_elo_after - m.player2_elo_before)
+                    ELSE NULL
                 END as elo_change
             FROM matches m
             JOIN leagues l ON m.league_id = l.id
@@ -804,9 +810,9 @@ router.get('/profile/:username', async (req, res) => {
             JOIN league_roster r2 ON m.player2_roster_id = r2.id
             JOIN league_roster me ON me.user_id = ? AND me.league_id = m.league_id
             WHERE (m.player1_roster_id = me.id OR m.player2_roster_id = me.id) AND m.is_accepted = ?
-            ORDER BY m.played_at DESC
+            ORDER BY COALESCE(m.played_at, m.created_at) DESC, m.id DESC
             LIMIT 10
-        `, [user.id, true]);
+        `, [true, true, user.id, true]);
         
         // Get user's badges (with error handling for missing tables)
         let badges = [];

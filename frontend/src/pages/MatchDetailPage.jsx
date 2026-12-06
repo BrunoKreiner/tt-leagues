@@ -188,21 +188,33 @@ export default function MatchDetailPage() {
         try {
           const meId = me?.id;
           if (!meId) return setEloPreview(null);
-          const otherRosterId = meId === match.player1_user_id ? match.player2_roster_id : match.player1_roster_id;
+          const isP2 = meId === match.player2_user_id && meId !== match.player1_user_id;
+          const otherRosterId = isP2 ? match.player1_roster_id : match.player2_roster_id;
+          const p1Pts = Number.isFinite(+values.player1_points_total) ? +values.player1_points_total : 0;
+          const p2Pts = Number.isFinite(+values.player2_points_total) ? +values.player2_points_total : 0;
           const payload = {
             league_id: match.league_id,
             player2_roster_id: otherRosterId,
-            player1_sets_won: values.player1_sets_won,
-            player2_sets_won: values.player2_sets_won,
-            player1_points_total: Number.isFinite(+values.player1_points_total) ? +values.player1_points_total : 0,
-            player2_points_total: Number.isFinite(+values.player2_points_total) ? +values.player2_points_total : 0,
+            player1_sets_won: isP2 ? values.player2_sets_won : values.player1_sets_won,
+            player2_sets_won: isP2 ? values.player1_sets_won : values.player2_sets_won,
+            player1_points_total: isP2 ? p2Pts : p1Pts,
+            player2_points_total: isP2 ? p1Pts : p2Pts,
           };
           if (
             payload.league_id && payload.player2_roster_id &&
             payload.player1_sets_won != null && payload.player2_sets_won != null
           ) {
             const { data } = await matchesAPI.previewElo(payload);
-            setEloPreview(data);
+            if (isP2 && data) {
+              setEloPreview({
+                ...data,
+                current_elos: { player1: data.current_elos?.player2, player2: data.current_elos?.player1 },
+                new_elos: { player1: data.new_elos?.player2, player2: data.new_elos?.player1 },
+                changes: { player1: data.changes?.player2, player2: data.changes?.player1 },
+              });
+            } else {
+              setEloPreview(data);
+            }
           } else {
             setEloPreview(null);
           }
@@ -299,7 +311,7 @@ export default function MatchDetailPage() {
           )}
           <div>{t('matchDetail.gameType')}: {GAME_TYPES.find((g) => g.value === match.game_type)?.label || match.game_type}</div>
           <div>{t('matchDetail.result')}: {match.player1_sets_won} - {match.player2_sets_won}</div>
-          {match.is_accepted && (
+          {match.is_accepted && match.elo_applied && (
             <div className="grid gap-1 md:grid-cols-2">
               <div>
                 <div className="text-muted-foreground">{p1Name} ELO</div>

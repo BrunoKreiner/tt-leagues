@@ -145,17 +145,13 @@ const ProfilePage = () => {
   const filteredEloHistory = eloHistory.filter(item => {
     if (timeWindow === 'all') return true;
     
-    // Skip items without recorded_at
-    if (!item.recorded_at) {
-      console.warn('Item missing recorded_at:', item);
+    const dateValue = item.played_at || item.recorded_at;
+    if (!dateValue) {
       return false;
     }
     
-    const itemDate = new Date(item.recorded_at);
-    
-    // Check if date is valid
+    const itemDate = new Date(dateValue);
     if (isNaN(itemDate.getTime())) {
-      console.error('Invalid date for item:', item);
       return false;
     }
     
@@ -199,26 +195,14 @@ const ProfilePage = () => {
       );
     }
 
-    // Simple SVG chart
-    const data = filteredEloHistory.reverse(); // Oldest to newest
-    
-    // Handle empty data
-    if (data.length === 0) {
-      return (
-        <div className="flex items-center justify-center h-64 text-muted-foreground">
-          No ELO history available for the selected time period.
-        </div>
-      );
-    }
-    
+    // Copy before reversing (oldest to newest) so state/cached arrays are never mutated
+    const chronological = [...filteredEloHistory].reverse();
+    const first = chronological[0];
+    const data = first && first.elo_before != null
+      ? [{ elo_after: first.elo_before, elo_before: first.elo_before, isBaseline: true, recorded_at: first.played_at || first.recorded_at }, ...chronological]
+      : chronological;
+
     const eloValues = data.map(item => item.elo_after).filter(val => val !== null && val !== undefined);
-    
-    console.log('Chart data:', { 
-      dataLength: data.length, 
-      eloValuesLength: eloValues.length, 
-      eloValues: eloValues,
-      data: data 
-    });
     
     if (eloValues.length === 0) {
       return (
@@ -240,12 +224,13 @@ const ProfilePage = () => {
       // Handle single data point case
       const xRatio = eloValues.length === 1 ? 0.5 : index / (eloValues.length - 1);
       const x = padding + xRatio * (width - 2 * padding);
-      const y = height - padding - ((elo - minElo) / range) * (height - 2 * padding);
+      const y = maxElo === minElo
+        ? height / 2
+        : height - padding - ((elo - minElo) / range) * (height - 2 * padding);
       
       // Validate coordinates to prevent NaN
       if (isNaN(x) || isNaN(y)) {
-        console.warn('Invalid chart coordinates:', { elo, index, x, y, minElo, range });
-        return `${padding},${height - padding}`; // Default to bottom-left
+        return `${padding},${height - padding}`;
       }
       
       return `${x},${y}`;
@@ -297,6 +282,10 @@ const ProfilePage = () => {
           {points.map((point, index) => {
             const [x, y] = point.split(',').map(Number);
             const item = data[index];
+            const opponentName = item.opponent_display_name || item.opponent_username || 'Opponent';
+            const tooltip = item.isBaseline
+              ? `Starting ELO: ${item.elo_after}`
+              : `vs ${opponentName}: ${item.elo_before} → ${item.elo_after} (${item.result})`;
             return (
               <circle
                 key={index}
@@ -305,8 +294,9 @@ const ProfilePage = () => {
                 r="3"
                 fill="#3b82f6"
                 className="cursor-pointer hover:r-4 transition-all"
-                title={`${item.opponent_username}: ${item.elo_before} → ${item.elo_after} (${item.result})`}
-              />
+              >
+                <title>{tooltip}</title>
+              </circle>
             );
           })}
         </svg>

@@ -35,7 +35,7 @@ const DashboardPage = () => {
         setMatchesError(null);
         setLeaguesError(null);
         const [matchesRes, leaguesRes, statsRes] = await Promise.allSettled([
-          matchesAPI.getAll({ limit: 5, status: 'accepted' }, { ttlMs: 10000 }),
+          matchesAPI.getAll({ limit: 5, status: 'accepted', mine: true }, { ttlMs: 10000 }),
           leaguesAPI.getAll({ limit: 10 }, { ttlMs: 10000 }),
           user?.id ? usersAPI.getStats(user.id, { ttlMs: 15000 }) : Promise.reject(new Error('no user id')),
         ]);
@@ -437,7 +437,7 @@ const DashboardPage = () => {
                       {delta != null ? (
                         <div
                           className="font-mono text-[12.5px]"
-                          style={{ color: delta > 0 ? 'var(--good)' : 'var(--bad)' }}
+                          style={{ color: delta > 0 ? 'var(--good)' : delta < 0 ? 'var(--bad)' : 'var(--fg-3)' }}
                         >
                           {delta > 0 ? '+' : ''}
                           {delta} ELO

@@ -1,46 +1,38 @@
 #!/usr/bin/env node
 /*
- Repair tool: rebuild elo_history and league_roster.current_elo so that the
- per-match elo_before/elo_after values form a correct chain.
-
- Bug being repaired: elo_before/elo_after were locked in at match-creation time
- against the player's then-current ELO and never re-chained on acceptance.
- When several matches were pending simultaneously and accepted in a batch,
- successive matches all started from the same baseline ELO instead of from the
- previous match's elo_after, leaving elo_history bouncy and current_elo
- dependent on whichever match happened to be applied last.
+ Repair tool: rebuild elo_history and league_roster.current_elo so that every
+ match uses the fixed symmetric ELO formula and forms an exact chronological chain.
 
  What this does, per league:
-   1. Find every roster's "true" starting ELO from the earliest elo_history row
-      (falls back to 1200 if a roster has no history).
-   2. Delete elo_history rows for that league.
-   3. Reset every involved roster's current_elo to its starting ELO.
-   4. Replay all is_accepted=true matches in chronological order
-      (COALESCE(played_at, accepted_at, created_at) ASC, id ASC), recomputing
-      each match's elo_before/after using the players' live current_elo, then
-      writing chained elo_history rows.
-   5. Recompute winner_roster_id from sets (no change unless previously wrong).
-   6. Pending (not-yet-accepted) matches are untouched — they'll be chained
-      correctly on acceptance by the patched accept code.
+   1. Replay all is_accepted=true matches in chronological order
+      (COALESCE(played_at, accepted_at, created_at) ASC, id ASC).
+   2. Determine each roster's starting ELO from earliest elo_history (id ASC)
+      or 1200 when --reset-base-1200 is passed (or when no history exists).
+   3. In --dry-run mode, prints a per-match diff of every match whose ELO
+      changes and a before/after summary per player without writing to the DB.
+   4. Otherwise, atomically deletes elo_history for the league, resets roster
+      starting ELOs, replays all accepted matches preserving each match's
+      played_at timestamp on elo_history.recorded_at, syncs winner_roster_id
+      and winner_id, and marks the league snapshot dirty.
 
  Usage:
-   node backend/scripts/repair-elo-chain.js                  # all leagues
-   node backend/scripts/repair-elo-chain.js --league 3       # one league
-   node backend/scripts/repair-elo-chain.js --dry-run        # log only
+   node backend/scripts/repair-elo-chain.js                       # all leagues
+   node backend/scripts/repair-elo-chain.js --league 3            # one league
+   node backend/scripts/repair-elo-chain.js --league 3 --dry-run  # inspect diffs only
+   node backend/scripts/repair-elo-chain.js --reset-base-1200     # force 1200 starting ELO
 */
 
 require('dotenv').config();
 
 const database = require('../src/models/database');
-const { calculateNewElos } = require('../src/utils/eloCalculator');
+const { rebuildLeagueEloChain } = require('../src/utils/eloChain');
 const { markLeagueSnapshotDirty } = require('../src/utils/leagueSnapshots');
 
 const args = process.argv.slice(2);
 const dryRun = args.includes('--dry-run');
+const resetBaseToDefault = args.includes('--reset-base-1200');
 const leagueIdx = args.indexOf('--league');
 const onlyLeagueId = leagueIdx >= 0 ? parseInt(args[leagueIdx + 1], 10) : null;
-
-const DEFAULT_INITIAL_ELO = 1200;
 
 async function repairLeague(leagueId) {
     const league = await database.get('SELECT id, name FROM leagues WHERE id = ?', [leagueId]);
@@ -49,121 +41,56 @@ async function repairLeague(leagueId) {
         return { leagueId, skipped: true };
     }
 
-    const matches = await database.all(
-        `SELECT id, player1_roster_id, player2_roster_id,
-                player1_sets_won, player2_sets_won,
-                player1_points_total, player2_points_total
-         FROM matches
-         WHERE league_id = ? AND is_accepted = ?
-         ORDER BY COALESCE(played_at, accepted_at, created_at) ASC, id ASC`,
-        [leagueId, true]
+    const report = dryRun
+        ? await rebuildLeagueEloChain(database, leagueId, {
+              includeUnappliedAccepted: true,
+              resetBaseToDefault,
+              dryRun: true,
+          })
+        : await database.withTransaction(async (tx) => {
+              return rebuildLeagueEloChain(tx, leagueId, {
+                  includeUnappliedAccepted: true,
+                  resetBaseToDefault,
+                  dryRun: false,
+              });
+          });
+
+    if (report.matches_replayed === 0) {
+        console.log(`[league ${leagueId} "${league.name}"] no accepted matches, nothing to repair.`);
+        return report;
+    }
+
+    console.log(
+        `[league ${leagueId} "${league.name}"] replayed ${report.matches_replayed} match(es) across ${report.roster_count} roster(s); ` +
+        `${report.matches_changed} match(es) changed${dryRun ? ' (dry-run)' : ''}`
     );
 
-    if (matches.length === 0) {
-        console.log(`[league ${leagueId} "${league.name}"] no accepted matches, nothing to repair.`);
-        return { leagueId, matches: 0 };
+    const changedMatches = report.match_diffs.filter((d) => d.changed);
+    if (changedMatches.length > 0) {
+        console.log('  Changed matches:');
+        for (const d of changedMatches) {
+            console.log(
+                `    #${d.match_id} (${d.played_at || 'no-date'}) ${d.player1_name} ${d.score} ${d.player2_name} [pts ${d.points}]: ` +
+                `OLD ${d.old.p1_before}->${d.old.p1_after} (${d.old.p1_change >= 0 ? '+' : ''}${d.old.p1_change}) / ` +
+                `${d.old.p2_before}->${d.old.p2_after} (${d.old.p2_change >= 0 ? '+' : ''}${d.old.p2_change})  ==>  ` +
+                `NEW ${d.new.p1_before}->${d.new.p1_after} (${d.new.p1_change >= 0 ? '+' : ''}${d.new.p1_change}) / ` +
+                `${d.new.p2_before}->${d.new.p2_after} (${d.new.p2_change >= 0 ? '+' : ''}${d.new.p2_change})`
+            );
+        }
     }
 
-    const rosterIds = Array.from(new Set(
-        matches.flatMap((m) => [m.player1_roster_id, m.player2_roster_id])
-    )).filter((id) => id != null);
-
-    const startingElo = new Map();
-    for (const rosterId of rosterIds) {
-        const earliest = await database.get(
-            `SELECT elo_before FROM elo_history
-             WHERE league_id = ? AND roster_id = ?
-             ORDER BY recorded_at ASC, id ASC LIMIT 1`,
-            [leagueId, rosterId]
-        );
-        startingElo.set(rosterId, earliest ? earliest.elo_before : DEFAULT_INITIAL_ELO);
+    console.log('  Player ELO summary:');
+    for (const r of report.roster_diffs) {
+        const diffStr = r.diff === 0 ? '0' : `${r.diff > 0 ? '+' : ''}${r.diff}`;
+        console.log(`    ${r.display_name} (roster ${r.roster_id}): ${r.old_elo} -> ${r.new_elo} (${diffStr})`);
     }
 
-    console.log(`[league ${leagueId} "${league.name}"] replaying ${matches.length} match(es) across ${rosterIds.length} roster(s)${dryRun ? ' (dry-run)' : ''}`);
-
-    if (dryRun) {
-        const liveElo = new Map(startingElo);
-        for (const m of matches) {
-            const p1Before = liveElo.get(m.player1_roster_id);
-            const p2Before = liveElo.get(m.player2_roster_id);
-            const didP1Win = m.player1_sets_won > m.player2_sets_won;
-            const r = calculateNewElos(
-                p1Before, p2Before,
-                m.player1_points_total || 0, m.player2_points_total || 0,
-                didP1Win, m.player1_sets_won, m.player2_sets_won
-            );
-            liveElo.set(m.player1_roster_id, r.newRating1);
-            liveElo.set(m.player2_roster_id, r.newRating2);
-        }
-        for (const rosterId of rosterIds) {
-            console.log(`    roster ${rosterId}: ${startingElo.get(rosterId)} -> ${liveElo.get(rosterId)}`);
-        }
-        return { leagueId, matches: matches.length };
+    if (!dryRun) {
+        await markLeagueSnapshotDirty(leagueId);
+        console.log(`[league ${leagueId} "${league.name}"] repaired.`);
     }
 
-    await database.withTransaction(async (tx) => {
-        await tx.run('DELETE FROM elo_history WHERE league_id = ?', [leagueId]);
-
-        for (const rosterId of rosterIds) {
-            await tx.run(
-                'UPDATE league_roster SET current_elo = ? WHERE league_id = ? AND id = ?',
-                [startingElo.get(rosterId), leagueId, rosterId]
-            );
-        }
-
-        for (const m of matches) {
-            const p1Roster = await tx.get(
-                'SELECT id, user_id, current_elo FROM league_roster WHERE id = ?',
-                [m.player1_roster_id]
-            );
-            const p2Roster = await tx.get(
-                'SELECT id, user_id, current_elo FROM league_roster WHERE id = ?',
-                [m.player2_roster_id]
-            );
-            if (!p1Roster || !p2Roster) {
-                throw new Error(`Missing roster row(s) while repairing match ${m.id}`);
-            }
-
-            const p1Before = p1Roster.current_elo;
-            const p2Before = p2Roster.current_elo;
-            const didP1Win = m.player1_sets_won > m.player2_sets_won;
-            const r = calculateNewElos(
-                p1Before, p2Before,
-                m.player1_points_total || 0, m.player2_points_total || 0,
-                didP1Win, m.player1_sets_won, m.player2_sets_won
-            );
-            const p1After = r.newRating1;
-            const p2After = r.newRating2;
-            const winnerRosterId = didP1Win ? p1Roster.id : p2Roster.id;
-
-            await tx.run(
-                `UPDATE matches
-                 SET player1_elo_before = ?, player2_elo_before = ?,
-                     player1_elo_after  = ?, player2_elo_after  = ?,
-                     winner_roster_id   = ?,
-                     elo_applied        = ?,
-                     elo_applied_at     = CURRENT_TIMESTAMP
-                 WHERE id = ?`,
-                [p1Before, p2Before, p1After, p2After, winnerRosterId, true, m.id]
-            );
-
-            await tx.run('UPDATE league_roster SET current_elo = ? WHERE id = ?', [p1After, p1Roster.id]);
-            await tx.run('UPDATE league_roster SET current_elo = ? WHERE id = ?', [p2After, p2Roster.id]);
-
-            await tx.run(
-                'INSERT INTO elo_history (user_id, league_id, roster_id, match_id, elo_before, elo_after, elo_change, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)',
-                [p1Roster.user_id || null, leagueId, p1Roster.id, m.id, p1Before, p1After, p1After - p1Before]
-            );
-            await tx.run(
-                'INSERT INTO elo_history (user_id, league_id, roster_id, match_id, elo_before, elo_after, elo_change, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)',
-                [p2Roster.user_id || null, leagueId, p2Roster.id, m.id, p2Before, p2After, p2After - p2Before]
-            );
-        }
-    });
-
-    await markLeagueSnapshotDirty(leagueId);
-    console.log(`[league ${leagueId} "${league.name}"] repaired.`);
-    return { leagueId, matches: matches.length };
+    return report;
 }
 
 (async () => {
