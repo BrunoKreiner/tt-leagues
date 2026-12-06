@@ -30,8 +30,8 @@ const EloSparkline = ({ userId, rosterId, leagueId, width = 60, height = 20, poi
         
         if (cancelled) return;
         
-        // Reverse to show oldest to newest (left to right)
-        const historyData = (res.data.items || []).reverse();
+        // Copy before reversing so we never mutate shared cached/in-flight API response arrays
+        const historyData = [...(res.data.items || [])].reverse();
         if (historyData.length === 0) {
           setData([]);
           return;
@@ -61,11 +61,15 @@ const EloSparkline = ({ userId, rosterId, leagueId, width = 60, height = 20, poi
     const eloValues = data.map(item => item.elo_after);
     const minElo = Math.min(...eloValues);
     const maxElo = Math.max(...eloValues);
-    const range = maxElo - minElo || 1; // Avoid division by zero
+    const range = maxElo - minElo;
+    const padY = Math.min(2, height / 4);
+    const innerH = Math.max(height - padY * 2, 1);
 
     const plotPoints = eloValues.map((elo, index) => {
       const x = (index / (eloValues.length - 1)) * width;
-      const y = height - ((elo - minElo) / range) * height;
+      const y = range === 0
+        ? height / 2
+        : padY + innerH - ((elo - minElo) / range) * innerH;
       return `${x},${y}`;
     });
 

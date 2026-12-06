@@ -109,20 +109,52 @@ const LeagueEloTimeline = ({ leagueId, players, playersStatus, playersError, elo
   const chartData = useMemo(() => {
     const dataMap = new Map();
     selectedSeries.forEach((entry) => {
-      if (!Array.isArray(entry.history)) return;
+      if (!Array.isArray(entry.history) || entry.history.length === 0) return;
       const lineKey = `roster_${entry.roster_id}`;
+
+      // Build series starting from the first match's elo_before so single-match players
+      // and the true baseline of the window are plotted accurately.
+      const first = entry.history[0];
+      const pointsToPlot = [];
+      if (first && first.elo_before != null) {
+        const firstTs = new Date(first.recorded_at).getTime();
+        if (Number.isFinite(firstTs)) {
+          pointsToPlot.push({
+            rawTimestamp: firstTs - 1,
+            displayTimestamp: firstTs,
+            elo: first.elo_before,
+          });
+        }
+      }
       entry.history.forEach((point) => {
-        const timestamp = new Date(point.recorded_at).getTime();
-        if (!Number.isFinite(timestamp)) return;
-        let row = dataMap.get(timestamp);
+        const ts = new Date(point.recorded_at).getTime();
+        if (!Number.isFinite(ts)) return;
+        pointsToPlot.push({
+          rawTimestamp: ts,
+          displayTimestamp: ts,
+          elo: point.elo_after,
+        });
+      });
+
+      // Avoid overwriting earlier matches when multiple matches share the exact same timestamp
+      // (e.g., date-only played_at on the same match day) by nudging colliding timestamps by +1ms.
+      let lastTs = -Infinity;
+      pointsToPlot.forEach((pt) => {
+        let ts = pt.rawTimestamp;
+        if (ts <= lastTs) {
+          ts = lastTs + 1;
+        }
+        lastTs = ts;
+
+        let row = dataMap.get(ts);
         if (!row) {
           row = {
-            timestamp,
-            label: format(new Date(timestamp), 'MMM d, yyyy'),
+            timestamp: ts,
+            label: format(new Date(pt.displayTimestamp), 'MMM d, yyyy'),
           };
-          dataMap.set(timestamp, row);
+          dataMap.set(ts, row);
         }
-        row[lineKey] = point.elo_after;
+        row[lineKey] = pt.elo;
       });
     });
     return Array.from(dataMap.values()).sort((a, b) => a.timestamp - b.timestamp);

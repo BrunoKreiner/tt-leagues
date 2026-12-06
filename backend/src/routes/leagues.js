@@ -45,13 +45,13 @@ const buildLeagueSnapshot = async (leagueId, leagueRow) => {
             lr.display_name,
             lr.current_elo,
             lr.joined_at,
-            COUNT(CASE 
-                WHEN lr.user_id IS NOT NULL AND (m.player1_id = lr.user_id OR m.player2_id = lr.user_id) THEN m.id
-                WHEN lr.user_id IS NULL AND (m.player1_roster_id = lr.id OR m.player2_roster_id = lr.id) THEN m.id
+            COUNT(DISTINCT CASE 
+                WHEN m.player1_roster_id = lr.id OR m.player2_roster_id = lr.id
+                     OR (lr.user_id IS NOT NULL AND (m.player1_id = lr.user_id OR m.player2_id = lr.user_id)) THEN m.id
             END) as matches_played,
-            COUNT(CASE 
-                WHEN lr.user_id IS NOT NULL AND m.winner_id = lr.user_id THEN m.id
-                WHEN lr.user_id IS NULL AND m.winner_roster_id = lr.id THEN m.id
+            COUNT(DISTINCT CASE 
+                WHEN m.winner_roster_id = lr.id
+                     OR (lr.user_id IS NOT NULL AND m.winner_id = lr.user_id) THEN m.id
             END) as matches_won,
             ROW_NUMBER() OVER (ORDER BY lr.current_elo DESC) as rank
         FROM league_roster lr
@@ -59,8 +59,9 @@ const buildLeagueSnapshot = async (leagueId, leagueRow) => {
         LEFT JOIN matches m ON m.league_id = lr.league_id 
             AND m.is_accepted = ?
             AND (
-                (lr.user_id IS NOT NULL AND (m.player1_id = lr.user_id OR m.player2_id = lr.user_id))
-                OR (lr.user_id IS NULL AND (m.player1_roster_id = lr.id OR m.player2_roster_id = lr.id))
+                m.player1_roster_id = lr.id
+                OR m.player2_roster_id = lr.id
+                OR (lr.user_id IS NOT NULL AND (m.player1_id = lr.user_id OR m.player2_id = lr.user_id))
             )
         WHERE lr.league_id = ? AND lr.is_participating = ?
         GROUP BY lr.id, lr.user_id, u.username, u.first_name, u.last_name, u.avatar_url, lr.display_name, lr.current_elo, lr.joined_at
@@ -72,6 +73,7 @@ const buildLeagueSnapshot = async (leagueId, leagueRow) => {
         'SELECT COUNT(*) as count FROM league_roster WHERE league_id = ? AND is_participating = ?',
         [leagueId, true]
     );
+    const totalCount = Number(totalRow?.count) || 0;
 
     const userIds = Array.from(new Set(
         leaderboard
@@ -113,14 +115,18 @@ const buildLeagueSnapshot = async (leagueId, leagueRow) => {
     }
 
     const leaderboardWithBadges = leaderboard.map((player) => {
-        const winRate = player.matches_played > 0
-            ? Math.round((player.matches_won / player.matches_played) * 100)
+        const matchesPlayed = Number(player.matches_played) || 0;
+        const matchesWon = Number(player.matches_won) || 0;
+        const winRate = matchesPlayed > 0
+            ? Math.round((matchesWon / matchesPlayed) * 100)
             : 0;
         const badgeList = player.user_id != null
             ? (badgesByUser.get(String(player.user_id)) || [])
             : [];
         return {
             ...player,
+            matches_played: matchesPlayed,
+            matches_won: matchesWon,
             win_rate: winRate,
             badges: badgeList,
         };
@@ -134,8 +140,8 @@ const buildLeagueSnapshot = async (leagueId, leagueRow) => {
         leaderboard_pagination: {
             page: 1,
             limit: SNAPSHOT_LEADERBOARD_LIMIT,
-            total: totalRow?.count || 0,
-            pages: Math.ceil((totalRow?.count || 0) / SNAPSHOT_LEADERBOARD_LIMIT)
+            total: totalCount,
+            pages: Math.ceil(totalCount / SNAPSHOT_LEADERBOARD_LIMIT)
         }
     };
 };
@@ -599,21 +605,22 @@ router.get('/:id/members', authenticateToken, validateId, async (req, res) => {
                 lr.is_admin as is_league_admin,
                 lr.is_participating,
                 lr.joined_at,
-                COUNT(CASE 
-                    WHEN lr.user_id IS NOT NULL AND (m.player1_id = lr.user_id OR m.player2_id = lr.user_id) THEN m.id
-                    WHEN lr.user_id IS NULL AND (m.player1_roster_id = lr.id OR m.player2_roster_id = lr.id) THEN m.id
+                COUNT(DISTINCT CASE 
+                    WHEN m.player1_roster_id = lr.id OR m.player2_roster_id = lr.id
+                         OR (lr.user_id IS NOT NULL AND (m.player1_id = lr.user_id OR m.player2_id = lr.user_id)) THEN m.id
                 END) as matches_played,
-                COUNT(CASE 
-                    WHEN lr.user_id IS NOT NULL AND m.winner_id = lr.user_id THEN m.id
-                    WHEN lr.user_id IS NULL AND m.winner_roster_id = lr.id THEN m.id
+                COUNT(DISTINCT CASE 
+                    WHEN m.winner_roster_id = lr.id
+                         OR (lr.user_id IS NOT NULL AND m.winner_id = lr.user_id) THEN m.id
                 END) as matches_won
             FROM league_roster lr
             LEFT JOIN users u ON lr.user_id = u.id
             LEFT JOIN matches m ON m.league_id = lr.league_id 
                 AND m.is_accepted = ?
                 AND (
-                    (lr.user_id IS NOT NULL AND (m.player1_id = lr.user_id OR m.player2_id = lr.user_id))
-                    OR (lr.user_id IS NULL AND (m.player1_roster_id = lr.id OR m.player2_roster_id = lr.id))
+                    m.player1_roster_id = lr.id
+                    OR m.player2_roster_id = lr.id
+                    OR (lr.user_id IS NOT NULL AND (m.player1_id = lr.user_id OR m.player2_id = lr.user_id))
                 )
             WHERE lr.league_id = ?
             GROUP BY lr.id, lr.user_id, u.username, u.first_name, u.last_name, lr.display_name, lr.current_elo, lr.is_admin, lr.is_participating, lr.joined_at
@@ -621,11 +628,17 @@ router.get('/:id/members', authenticateToken, validateId, async (req, res) => {
         `, [true, leagueId]);
         
         res.json({
-            members: members.map(member => ({
-                ...member,
-                win_rate: member.matches_played > 0 ? 
-                    Math.round((member.matches_won / member.matches_played) * 100) : 0
-            }))
+            members: members.map(member => {
+                const matchesPlayed = Number(member.matches_played) || 0;
+                const matchesWon = Number(member.matches_won) || 0;
+                return {
+                    ...member,
+                    matches_played: matchesPlayed,
+                    matches_won: matchesWon,
+                    win_rate: matchesPlayed > 0 ? 
+                        Math.round((matchesWon / matchesPlayed) * 100) : 0
+                };
+            })
         });
     } catch (error) {
         console.error('Get league members error:', error);
@@ -758,6 +771,21 @@ router.post('/:id/roster/:rosterId/assign', authenticateToken, requireLeagueAdmi
             await tx.run(
                 'UPDATE league_roster SET user_id = ?, display_name = ? WHERE league_id = ? AND id = ?',
                 [userId, displayName, leagueId, rosterId]
+            );
+
+            // Backfill legacy user_id columns on matches played as this placeholder so
+            // match history, W/L stats, and user ELO history all link seamlessly
+            await tx.run(
+                'UPDATE matches SET player1_id = ? WHERE league_id = ? AND player1_roster_id = ? AND player1_id IS NULL',
+                [userId, leagueId, rosterId]
+            );
+            await tx.run(
+                'UPDATE matches SET player2_id = ? WHERE league_id = ? AND player2_roster_id = ? AND player2_id IS NULL',
+                [userId, leagueId, rosterId]
+            );
+            await tx.run(
+                'UPDATE matches SET winner_id = ? WHERE league_id = ? AND winner_roster_id = ? AND winner_id IS NULL',
+                [userId, leagueId, rosterId]
             );
 
             // Update ELO history records to link them to the user_id
@@ -1069,9 +1097,10 @@ router.post('/:id/join-requests/:requestId/approve', authenticateToken, requireL
             WHERE m.league_id = ? 
             AND (m.player1_id = ? OR m.player2_id = ?)
             AND m.is_accepted = ?
-            ORDER BY m.played_at DESC
+            AND m.elo_applied = ?
+            ORDER BY COALESCE(m.played_at, m.created_at) DESC, m.id DESC
             LIMIT 1
-        `, [joinRequest.user_id, joinRequest.user_id, leagueId, joinRequest.user_id, joinRequest.user_id, true]);
+        `, [joinRequest.user_id, joinRequest.user_id, leagueId, joinRequest.user_id, joinRequest.user_id, true, true]);
 
         let initialElo = 1200;
         if (lastMatch && lastMatch.last_elo) {
@@ -1235,9 +1264,10 @@ router.post('/:id/join', authenticateToken, validateId, async (req, res) => {
             WHERE m.league_id = ? 
             AND (m.player1_id = ? OR m.player2_id = ?)
             AND m.is_accepted = ?
-            ORDER BY m.played_at DESC
+            AND m.elo_applied = ?
+            ORDER BY COALESCE(m.played_at, m.created_at) DESC, m.id DESC
             LIMIT 1
-        `, [req.user.id, req.user.id, leagueId, req.user.id, req.user.id, true]);
+        `, [req.user.id, req.user.id, leagueId, req.user.id, req.user.id, true, true]);
         
         const initialElo = lastMatch && lastMatch.last_elo ? lastMatch.last_elo : 1200;
         
@@ -1350,13 +1380,13 @@ router.get('/:id/leaderboard', optionalAuth, validateId, validatePagination, asy
                 lr.display_name,
                 lr.current_elo,
                 lr.joined_at,
-                COUNT(CASE 
-                    WHEN lr.user_id IS NOT NULL AND (m.player1_id = lr.user_id OR m.player2_id = lr.user_id) THEN m.id
-                    WHEN lr.user_id IS NULL AND (m.player1_roster_id = lr.id OR m.player2_roster_id = lr.id) THEN m.id
+                COUNT(DISTINCT CASE 
+                    WHEN m.player1_roster_id = lr.id OR m.player2_roster_id = lr.id
+                         OR (lr.user_id IS NOT NULL AND (m.player1_id = lr.user_id OR m.player2_id = lr.user_id)) THEN m.id
                 END) as matches_played,
-                COUNT(CASE 
-                    WHEN lr.user_id IS NOT NULL AND m.winner_id = lr.user_id THEN m.id
-                    WHEN lr.user_id IS NULL AND m.winner_roster_id = lr.id THEN m.id
+                COUNT(DISTINCT CASE 
+                    WHEN m.winner_roster_id = lr.id
+                         OR (lr.user_id IS NOT NULL AND m.winner_id = lr.user_id) THEN m.id
                 END) as matches_won,
                 ROW_NUMBER() OVER (ORDER BY lr.current_elo DESC) as rank
             FROM league_roster lr
@@ -1364,8 +1394,9 @@ router.get('/:id/leaderboard', optionalAuth, validateId, validatePagination, asy
             LEFT JOIN matches m ON m.league_id = lr.league_id 
                 AND m.is_accepted = ?
                 AND (
-                    (lr.user_id IS NOT NULL AND (m.player1_id = lr.user_id OR m.player2_id = lr.user_id))
-                    OR (lr.user_id IS NULL AND (m.player1_roster_id = lr.id OR m.player2_roster_id = lr.id))
+                    m.player1_roster_id = lr.id
+                    OR m.player2_roster_id = lr.id
+                    OR (lr.user_id IS NOT NULL AND (m.player1_id = lr.user_id OR m.player2_id = lr.user_id))
                 )
             WHERE lr.league_id = ? AND lr.is_participating = ?
             GROUP BY lr.id, lr.user_id, u.username, u.first_name, u.last_name, u.avatar_url, lr.display_name, lr.current_elo, lr.joined_at
@@ -1377,6 +1408,7 @@ router.get('/:id/leaderboard', optionalAuth, validateId, validatePagination, asy
         const totalRow = await database.get(
             'SELECT COUNT(*) as count FROM league_roster WHERE league_id = ? AND is_participating = ?'
         , [leagueId, true]);
+        const totalCount = Number(totalRow?.count) || 0;
         
         let badgesByUser = new Map();
         if (includeBadges) {
@@ -1424,12 +1456,16 @@ router.get('/:id/leaderboard', optionalAuth, validateId, validatePagination, asy
         }
 
         const leaderboardWithBadges = leaderboard.map((player) => {
-            const winRate = player.matches_played > 0
-                ? Math.round((player.matches_won / player.matches_played) * 100)
+            const matchesPlayed = Number(player.matches_played) || 0;
+            const matchesWon = Number(player.matches_won) || 0;
+            const winRate = matchesPlayed > 0
+                ? Math.round((matchesWon / matchesPlayed) * 100)
                 : 0;
             if (!includeBadges) {
                 return {
                     ...player,
+                    matches_played: matchesPlayed,
+                    matches_won: matchesWon,
                     win_rate: winRate,
                 };
             }
@@ -1438,6 +1474,8 @@ router.get('/:id/leaderboard', optionalAuth, validateId, validatePagination, asy
                 : [];
             return {
                 ...player,
+                matches_played: matchesPlayed,
+                matches_won: matchesWon,
                 win_rate: winRate,
                 badges: badgeList,
             };
@@ -1451,8 +1489,8 @@ router.get('/:id/leaderboard', optionalAuth, validateId, validatePagination, asy
             pagination: {
                 page,
                 limit,
-                total: totalRow?.count || 0,
-                pages: Math.ceil((totalRow?.count || 0) / limit)
+                total: totalCount,
+                pages: Math.ceil(totalCount / limit)
             }
         });
     } catch (error) {
@@ -1489,17 +1527,24 @@ router.get('/:id/elo-range', optionalAuth, validateId, async (req, res) => {
             }
         }
 
-        const rangeRow = await database.get(
-            'SELECT MIN(current_elo) as min_elo, MAX(current_elo) as max_elo FROM league_roster WHERE league_id = ?',
-            [leagueId]
-        );
+        const [rosterRange, historyRange] = await Promise.all([
+            database.get(
+                'SELECT MIN(current_elo) as min_elo, MAX(current_elo) as max_elo FROM league_roster WHERE league_id = ?',
+                [leagueId]
+            ),
+            database.get(
+                `SELECT
+                    MIN(CASE WHEN elo_before < elo_after THEN elo_before ELSE elo_after END) as min_elo,
+                    MAX(CASE WHEN elo_before > elo_after THEN elo_before ELSE elo_after END) as max_elo
+                 FROM elo_history WHERE league_id = ?`,
+                [leagueId]
+            ),
+        ]);
 
-        let minElo = null;
-        let maxElo = null;
-        if (rangeRow) {
-            minElo = rangeRow.min_elo;
-            maxElo = rangeRow.max_elo;
-        }
+        const minCandidates = [rosterRange?.min_elo, historyRange?.min_elo].filter((v) => v != null).map(Number);
+        const maxCandidates = [rosterRange?.max_elo, historyRange?.max_elo].filter((v) => v != null).map(Number);
+        const minElo = minCandidates.length > 0 ? Math.min(...minCandidates) : null;
+        const maxElo = maxCandidates.length > 0 ? Math.max(...maxCandidates) : null;
 
         if (league.is_public) {
             setPublicCacheHeaders(req, res);
@@ -1591,6 +1636,8 @@ router.get('/:id/elo-timeline', optionalAuth, validateId, async (req, res) => {
         const historyPlaceholders = rosterIdList.map(() => '?').join(', ');
         const historyRows = await database.all(`
             SELECT 
+                eh.id,
+                eh.match_id,
                 eh.roster_id,
                 eh.user_id,
                 eh.elo_before,
@@ -1600,7 +1647,7 @@ router.get('/:id/elo-timeline', optionalAuth, validateId, async (req, res) => {
             FROM elo_history eh
             LEFT JOIN matches m ON eh.match_id = m.id
             WHERE eh.league_id = ? AND eh.roster_id IN (${historyPlaceholders})
-            ORDER BY COALESCE(m.played_at, eh.recorded_at) ASC
+            ORDER BY eh.id ASC
         `, [leagueId, ...rosterIdList]);
 
         historyRows.forEach((row) => {
@@ -1611,6 +1658,8 @@ router.get('/:id/elo-timeline', optionalAuth, validateId, async (req, res) => {
                 recordedAt = row.played_at;
             }
             entry.history.push({
+                id: row.id,
+                match_id: row.match_id,
                 recorded_at: recordedAt,
                 elo_before: row.elo_before,
                 elo_after: row.elo_after
@@ -1674,11 +1723,11 @@ router.get('/:id/roster/:rosterId/elo-history', optionalAuth, validateId, valida
             return res.status(404).json({ error: 'Roster member not found' });
         }
         
-        // Build query for ELO history by roster_id
-        // Use LEFT JOINs and fallbacks for opponent info (in case opponent roster was deleted)
+        // Build query for ELO history by roster_id.
+        // Order by eh.id DESC so chain order is exact and deterministic even when timestamps tie.
         let query = `
             SELECT 
-                eh.recorded_at, eh.elo_before, eh.elo_after, 
+                eh.id, eh.recorded_at, eh.elo_before, eh.elo_after, 
                 (eh.elo_after - eh.elo_before) as elo_change,
                 eh.match_id, m.played_at,
                 COALESCE(opp_roster.display_name, opp_user.username, 'Unknown') as opponent_display_name,
@@ -1722,15 +1771,17 @@ router.get('/:id/roster/:rosterId/elo-history', optionalAuth, validateId, valida
         `;
         
         const totalCount = await database.get(countQuery, [rosterId, leagueId]);
+        const total = Number(totalCount?.count) || 0;
         
-        // Get paginated results
-        query += ` ORDER BY eh.recorded_at DESC LIMIT ? OFFSET ?`;
+        // Get paginated results in exact reverse chain order
+        query += ` ORDER BY eh.id DESC LIMIT ? OFFSET ?`;
         params.push(limit, offset);
         
         const items = await database.all(query, params);
         
         res.json({
             items: items.map(item => ({
+                id: item.id,
                 recorded_at: item.recorded_at,
                 elo_before: item.elo_before,
                 elo_after: item.elo_after,
@@ -1745,8 +1796,8 @@ router.get('/:id/roster/:rosterId/elo-history', optionalAuth, validateId, valida
             pagination: {
                 page,
                 limit,
-                total: totalCount.count,
-                pages: Math.ceil(totalCount.count / limit)
+                total,
+                pages: Math.ceil(total / limit)
             }
         });
     } catch (error) {
@@ -1842,7 +1893,7 @@ router.get('/:id/matches', optionalAuth, validateId, validatePagination, async (
             LEFT JOIN users u1_fallback ON m.player1_id = u1_fallback.id
             LEFT JOIN users u2_fallback ON m.player2_id = u2_fallback.id
             WHERE ${whereClause}
-            ORDER BY m.played_at DESC
+            ORDER BY COALESCE(m.played_at, m.created_at) DESC, m.id DESC
             LIMIT ? OFFSET ?
         `, [...params, limit, offset]);
         
@@ -1850,14 +1901,15 @@ router.get('/:id/matches', optionalAuth, validateId, validatePagination, async (
             `SELECT COUNT(*) as count FROM matches m WHERE ${whereClause}`,
             params
         );
+        const total = Number(totalCount?.count) || 0;
         
         res.json({
             matches,
             pagination: {
                 page,
                 limit,
-                total: totalCount.count,
-                pages: Math.ceil(totalCount.count / limit)
+                total,
+                pages: Math.ceil(total / limit)
             }
         });
     } catch (error) {

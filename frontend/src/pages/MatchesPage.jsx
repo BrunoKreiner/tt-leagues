@@ -91,7 +91,7 @@ export default function MatchesPage() {
   };
 
   const yourEloDelta = (m) => {
-    if (!m.is_accepted) return null;
+    if (!m.is_accepted || !m.elo_applied) return null;
     const meId = me?.id;
     if (!meId) return null;
     if (m.player1_user_id === meId && m.player1_elo_after != null && m.player1_elo_before != null) {

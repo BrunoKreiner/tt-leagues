@@ -182,16 +182,23 @@ const LeagueDetailPage = () => {
         const snapshotLeaderboard = Array.isArray(leagueData.leaderboard) ? leagueData.leaderboard : [];
         setLeaderboard(snapshotLeaderboard);
         const paginationData = leagueData.leaderboard_pagination;
-        if (
-          paginationData &&
-          typeof paginationData.page === 'number' &&
-          typeof paginationData.pages === 'number' &&
-          typeof paginationData.total === 'number' &&
-          typeof paginationData.limit === 'number'
-        ) {
-          setLeaderboardPagination(paginationData);
+        if (paginationData) {
+          const parsedPage = Number(paginationData.page);
+          const parsedPages = Number(paginationData.pages);
+          const parsedTotal = Number(paginationData.total);
+          const parsedLimit = Number(paginationData.limit);
+          if (
+            Number.isFinite(parsedPage) &&
+            Number.isFinite(parsedPages) &&
+            Number.isFinite(parsedTotal) &&
+            Number.isFinite(parsedLimit)
+          ) {
+            setLeaderboardPagination({ page: parsedPage, pages: parsedPages, total: parsedTotal, limit: parsedLimit });
+          } else {
+            setLeaderboardPagination({ page: 1, pages: 1, total: snapshotLeaderboard.length, limit: 20 });
+          }
         } else {
-          setLeaderboardPagination({ page: 1, pages: 1, total: 0, limit: 20 });
+          setLeaderboardPagination({ page: 1, pages: 1, total: snapshotLeaderboard.length, limit: 20 });
         }
         setLeaderboardStatus('loaded');
       } catch (err) {
@@ -298,16 +305,23 @@ const LeagueDetailPage = () => {
       const snapshotLeaderboard = Array.isArray(leagueData.leaderboard) ? leagueData.leaderboard : [];
       setLeaderboard(snapshotLeaderboard);
       const paginationData = leagueData.leaderboard_pagination;
-      if (
-        paginationData &&
-        typeof paginationData.page === 'number' &&
-        typeof paginationData.pages === 'number' &&
-        typeof paginationData.total === 'number' &&
-        typeof paginationData.limit === 'number'
-      ) {
-        setLeaderboardPagination(paginationData);
+      if (paginationData) {
+        const parsedPage = Number(paginationData.page);
+        const parsedPages = Number(paginationData.pages);
+        const parsedTotal = Number(paginationData.total);
+        const parsedLimit = Number(paginationData.limit);
+        if (
+          Number.isFinite(parsedPage) &&
+          Number.isFinite(parsedPages) &&
+          Number.isFinite(parsedTotal) &&
+          Number.isFinite(parsedLimit)
+        ) {
+          setLeaderboardPagination({ page: parsedPage, pages: parsedPages, total: parsedTotal, limit: parsedLimit });
+        } else {
+          setLeaderboardPagination({ page: 1, pages: 1, total: snapshotLeaderboard.length, limit: 20 });
+        }
       } else {
-        setLeaderboardPagination({ page: 1, pages: 1, total: 0, limit: 20 });
+        setLeaderboardPagination({ page: 1, pages: 1, total: snapshotLeaderboard.length, limit: 20 });
       }
       setLeaderboardStatus('loaded');
       await fetchEloRange({ ttlMs: 0 });
@@ -332,18 +346,26 @@ const LeagueDetailPage = () => {
       setLeaderboardError(null);
       const res = await leaguesAPI.getLeaderboard(id, { page, limit: 20 }, { ttlMs: 10000 });
       const leaderboardData = res.data?.leaderboard;
-      setLeaderboard(Array.isArray(leaderboardData) ? leaderboardData : []);
+      const list = Array.isArray(leaderboardData) ? leaderboardData : [];
+      setLeaderboard(list);
       const paginationData = res.data?.pagination;
-      if (
-        paginationData &&
-        typeof paginationData.page === 'number' &&
-        typeof paginationData.pages === 'number' &&
-        typeof paginationData.total === 'number' &&
-        typeof paginationData.limit === 'number'
-      ) {
-        setLeaderboardPagination(paginationData);
+      if (paginationData) {
+        const parsedPage = Number(paginationData.page);
+        const parsedPages = Number(paginationData.pages);
+        const parsedTotal = Number(paginationData.total);
+        const parsedLimit = Number(paginationData.limit);
+        if (
+          Number.isFinite(parsedPage) &&
+          Number.isFinite(parsedPages) &&
+          Number.isFinite(parsedTotal) &&
+          Number.isFinite(parsedLimit)
+        ) {
+          setLeaderboardPagination({ page: parsedPage, pages: parsedPages, total: parsedTotal, limit: parsedLimit });
+        } else {
+          setLeaderboardPagination({ page: 1, pages: 1, total: list.length, limit: 20 });
+        }
       } else {
-        setLeaderboardPagination({ page: 1, pages: 1, total: 0, limit: 20 });
+        setLeaderboardPagination({ page: 1, pages: 1, total: list.length, limit: 20 });
       }
       setLeaderboardStatus('loaded');
     } catch (e) {
@@ -1081,25 +1103,27 @@ const LeagueDetailPage = () => {
                       {m.elo_applied ? (
                         <>
                           <span className={`text-xs font-medium ${player1Won ? 'text-green-400' : player2Won ? 'text-red-400' : 'text-gray-400'}`}>
-                            {m.player1_elo_before || 'N/A'}
-                            {m.player1_elo_after && m.player1_elo_before && (
-                              <span className={m.player1_elo_after > m.player1_elo_before ? 'text-green-400' : 'text-red-400'}>
-                                {m.player1_elo_after > m.player1_elo_before ? ' (+' : ' ('}
-                                {m.player1_elo_after - m.player1_elo_before}
-                                {m.player1_elo_after > m.player1_elo_before ? ')' : ')'}
-                              </span>
-                            )}
+                            {m.player1_elo_before ?? 'N/A'}
+                            {m.player1_elo_after != null && m.player1_elo_before != null && (() => {
+                              const d1 = m.player1_elo_after - m.player1_elo_before;
+                              return (
+                                <span className={d1 > 0 ? 'text-green-400' : d1 < 0 ? 'text-red-400' : 'text-gray-400'}>
+                                  {d1 > 0 ? ` (+${d1})` : ` (${d1})`}
+                                </span>
+                              );
+                            })()}
                           </span>
                           <span className="text-gray-500 text-xs">vs</span>
                           <span className={`text-xs font-medium ${player2Won ? 'text-green-400' : player1Won ? 'text-red-400' : 'text-gray-400'}`}>
-                            {m.player2_elo_before || 'N/A'}
-                            {m.player2_elo_after && m.player2_elo_before && (
-                              <span className={m.player2_elo_after > m.player2_elo_before ? 'text-green-400' : 'text-red-400'}>
-                                {m.player2_elo_after > m.player2_elo_before ? ' (+' : ' ('}
-                                {m.player2_elo_after - m.player2_elo_before}
-                                {m.player2_elo_after > m.player2_elo_before ? ')' : ')'}
-                              </span>
-                            )}
+                            {m.player2_elo_before ?? 'N/A'}
+                            {m.player2_elo_after != null && m.player2_elo_before != null && (() => {
+                              const d2 = m.player2_elo_after - m.player2_elo_before;
+                              return (
+                                <span className={d2 > 0 ? 'text-green-400' : d2 < 0 ? 'text-red-400' : 'text-gray-400'}>
+                                  {d2 > 0 ? ` (+${d2})` : ` (${d2})`}
+                                </span>
+                              );
+                            })()}
                           </span>
                         </>
                       ) : (

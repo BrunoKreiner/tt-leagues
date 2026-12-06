@@ -198,6 +198,7 @@ export const matchesAPI = {
   acceptAllByLeague: (leagueId) => api.post(`/matches/leagues/${leagueId}/accept-all`),
   acceptAllPending: () => api.post('/matches/accept-all-pending'),
   consolidateLeague: (leagueId) => api.post(`/matches/leagues/${leagueId}/consolidate`),
+  recalculateLeagueElo: (leagueId, params) => api.post(`/matches/leagues/${leagueId}/recalculate-elo`, {}, { params }),
   debugConsolidation: (leagueId, options) => cachedGet(`/matches/debug/consolidation/${leagueId}`, {}, options),
 };
 
